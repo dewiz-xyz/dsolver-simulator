@@ -582,21 +582,17 @@ pub struct RangeGap {
 }
 
 impl RangeGap {
-    /// A gap with RFQ time bounds and no block bounds lost only RFQ updates, the same
-    /// rule coverage applies to a block backend.
-    pub fn rfq_only(&self) -> bool {
-        self.from_block.is_none()
+    /// Whether a read of `backends` loses messages to the gap. A gap with
+    /// observation time bounds and no block bounds lost only book updates, as
+    /// coverage reads it, so a read without books loses nothing to it.
+    pub fn affects(&self, backends: &[Backend]) -> bool {
+        let books_only = self.from_block.is_none()
             && self.to_block_inclusive.is_none()
             && self
                 .from_observed_at_ms
                 .zip(self.to_observed_at_ms)
-                .is_some_and(|(from, to)| from <= to)
-    }
-
-    /// Whether a read of `backends` loses messages to the gap. One that lost only
-    /// book updates loses nothing a read without books needs.
-    pub fn affects(&self, backends: &[Backend]) -> bool {
-        !self.rfq_only()
+                .is_some_and(|(from, to)| from <= to);
+        !books_only
             || backends
                 .iter()
                 .any(|backend| backend.uses_observation_time())

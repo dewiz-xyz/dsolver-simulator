@@ -96,7 +96,8 @@ impl<P: ReadConnectionProvider> StateHistoryReader<P> {
         let backends = query
             .backends
             .iter()
-            .map(|backend| broadcaster_backend(*backend))
+            .copied()
+            .map(BroadcasterBackend::from)
             .collect::<Vec<_>>();
         let checkpoint = self.checkpoint_before(query).await?;
         let archive = self
@@ -239,15 +240,6 @@ pub(super) fn rebuild_base(
             Err(RawSnapshotError::BoundaryNotYetStored(position))
         }
         _ => Err(RawSnapshotError::NoCheckpoint(position)),
-    }
-}
-
-fn broadcaster_backend(backend: Backend) -> BroadcasterBackend {
-    match backend {
-        Backend::Native => BroadcasterBackend::Native,
-        Backend::Vm => BroadcasterBackend::Vm,
-        Backend::Rfq => BroadcasterBackend::Rfq,
-        Backend::PropAmm => BroadcasterBackend::PropAmm,
     }
 }
 
@@ -403,7 +395,7 @@ fn checkpoint_partitions(
     }
     partitions
         .into_iter()
-        .map(|(backend, checkpoint)| Ok((backend, checkpoint.finish(backend)?)))
+        .map(|(backend, checkpoint)| checkpoint.finish(backend).map(|rebuilt| (backend, rebuilt)))
         .collect()
 }
 
@@ -522,7 +514,7 @@ mod tests {
         payloads_json.push(snapshot("snapshot_end").to_string());
         CheckpointArchive {
             metadata: crate::ArchiveMetadata {
-                schema_version: 1,
+                schema_version: crate::ARCHIVE_SCHEMA_VERSION,
                 chain_id: 8453,
                 position: StreamPosition {
                     generation: 1,
@@ -531,8 +523,8 @@ mod tests {
                 state_version: None,
                 kind: crate::CheckpointKind::Interval,
                 block_number: 100,
-                rfq_observed_at_ms: None,
-                prop_amm_observed_at_ms: None,
+                rfq_observed_at_ms: Some(100_000),
+                prop_amm_observed_at_ms: Some(100_000),
                 backends: vec![Backend::Rfq, Backend::PropAmm],
             },
             payloads_json,
@@ -550,7 +542,7 @@ mod tests {
                 message_seq,
             },
             observed_at_ms: 0,
-            payload_format_version: 1,
+            payload_format_version: crate::DELTA_PAYLOAD_FORMAT_VERSION,
             raw_payload: serde_json::value::RawValue::from_string(envelope.to_string())?,
             applicable_backends: Vec::new(),
         })
@@ -598,7 +590,7 @@ mod tests {
              "states": [bebop_a, bebop_b, book("rfq:native", "native-a", 3)?]},
             {"backend": "prop_amm", "blockNumber": 100},
         ])]);
-        let bebop_a = book("rfq:bebop", "bebop-a", 4)?;
+        let bebop_a_repriced = book("rfq:bebop", "bebop-a", 4)?;
         let metric = book("rfq:metric", "metric-a", 5)?;
         let bebop_b_again = book("rfq:bebop", "bebop-b", 6)?;
         let native = book("rfq:native", "native-a", 7)?;
@@ -607,7 +599,7 @@ mod tests {
             book_delta(
                 2,
                 json!({"backend": "rfq", "blockNumber": 101,
-                       "updatedStates": [changed("rfq", &bebop_a)],
+                       "updatedStates": [changed("rfq", &bebop_a_repriced)],
                        "removedPairs": [removed(&bebop_b)]}),
             )?,
             book_delta(
@@ -632,10 +624,30 @@ mod tests {
             serde_json::to_value(rebuilt)?,
             decoded(json!([
                 {"backend": "rfq", "blockNumber": 103,
-                 "states": [bebop_a, bebop_b_again, native]},
+                 "states": [bebop_a_repriced, bebop_b_again, native]},
                 {"backend": "prop_amm", "blockNumber": 101, "syncStatuses": metric_ready,
                  "states": [metric]},
             ]))?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_rebuilt_book_keeps_its_price_to_the_bit() -> anyhow::Result<()> {
+        let price = 1.815_127_235_576_368_3e-7;
+        let mut native = book("rfq:native", "native-a", 1)?;
+        native["state"]["state"]["book"]["bids"]["levels"][0]["price"] = json!(price);
+        let archive = book_archive(vec![json!([
+            {"backend": "rfq", "blockNumber": 100, "states": [native]},
+            {"backend": "prop_amm", "blockNumber": 100},
+        ])]);
+
+        let rebuilt = serde_json::to_value(rebuild_partitions(&archive, &[], &BOOKS)?)?;
+
+        assert_eq!(
+            rebuilt[0]["states"][0]["state"]["state"]["book"]["bids"]["levels"][0]["price"]
+                .as_f64(),
+            Some(price)
         );
         Ok(())
     }

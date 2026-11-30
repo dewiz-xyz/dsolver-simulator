@@ -1622,10 +1622,10 @@ fn apply_update_message(
         partition_state.block_number = Some(partition.block_number);
         partition_state.sync_statuses = partition.sync_statuses.clone();
 
-        let applied = apply_book_update(&mut partition_state.states, partition);
-        assert!(
-            applied.is_ok(),
-            "staged broadcaster update does not apply: {applied:?}"
+        assert_eq!(
+            apply_book_update(&mut partition_state.states, partition),
+            Ok(()),
+            "staged broadcaster update does not apply"
         );
 
         for entry in &partition.new_pairs {
