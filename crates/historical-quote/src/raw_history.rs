@@ -88,8 +88,8 @@ fn stored_messages(
             "a boundary checkpoint lies in the range".to_owned(),
         ));
     }
-    // Raw requests never name RFQ, so a gap that lost only RFQ updates loses none here.
-    if range.gaps.iter().any(|gap| !gap.rfq_only()) {
+    let backends = history_backends(&request.backends);
+    if range.gaps.iter().any(|gap| gap.affects(&backends)) {
         return Err(HistoricalError::HistoryUnavailable(
             "the history lost messages in the range".to_owned(),
         ));

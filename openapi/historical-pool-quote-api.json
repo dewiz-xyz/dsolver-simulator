@@ -2628,7 +2628,7 @@
       },
       "RawSnapshotRequest": {
         "type": "object",
-        "description": "Request for the raw snapshot the broadcaster served at a stream position,\nfor backends kept as raw Tycho messages.",
+        "description": "Request for the snapshot the broadcaster served at a stream position. A\nbackend kept raw comes as raw Tycho messages, and a book backend as its\ndecoded books.",
         "required": [
           "requestId",
           "apiRevision",

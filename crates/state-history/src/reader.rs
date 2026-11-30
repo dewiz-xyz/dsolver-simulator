@@ -592,6 +592,15 @@ impl RangeGap {
                 .zip(self.to_observed_at_ms)
                 .is_some_and(|(from, to)| from <= to)
     }
+
+    /// Whether a read of `backends` loses messages to the gap. One that lost only
+    /// book updates loses nothing a read without books needs.
+    pub fn affects(&self, backends: &[Backend]) -> bool {
+        !self.rfq_only()
+            || backends
+                .iter()
+                .any(|backend| backend.uses_observation_time())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4967,5 +4976,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn gap(blocks: Option<(u64, u64)>, observed: Option<(u64, u64)>) -> RangeGap {
+        RangeGap {
+            kind: RangeGapKind::Recorded,
+            generation: Some(1),
+            from_message_seq: Some(10),
+            to_message_seq: Some(10),
+            from_position: None,
+            to_position: None,
+            from_block: blocks.map(|(from, _)| from),
+            to_block_inclusive: blocks.map(|(_, to)| to),
+            from_observed_at_ms: observed.map(|(from, _)| from),
+            to_observed_at_ms: observed.map(|(_, to)| to),
+            reason: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_gap_that_lost_only_book_updates_affects_only_a_read_with_books() {
+        let books_only = gap(None, Some((1_000, 1_000)));
+        let blocks = gap(Some((100, 101)), None);
+
+        assert!(!books_only.affects(&[Backend::Native]));
+        assert!(!books_only.affects(&[Backend::Native, Backend::Vm]));
+        assert!(books_only.affects(&[Backend::Native, Backend::Rfq]));
+        assert!(books_only.affects(&[Backend::PropAmm]));
+        assert!(blocks.affects(&[Backend::Native]));
+        assert!(blocks.affects(&[Backend::Rfq]));
     }
 }

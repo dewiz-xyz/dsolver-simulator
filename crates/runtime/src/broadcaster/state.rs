@@ -27,14 +27,13 @@ use crate::chain_head::{ChainHeadAgreement, ChainHeadSnapshot};
 use crate::models::tokens::TokenStore;
 
 use simulator_core::broadcaster::{
-    apply_raw_protocol_messages, complete_broadcaster_partition_block,
+    apply_book_update, apply_raw_protocol_messages, complete_broadcaster_partition_block,
     complete_broadcaster_snapshot_head, fold_account_update_into_snapshot,
     merge_shared_vm_accounts, raw_residue_entry_count, BlockIdentity, BroadcasterBackend,
     BroadcasterBackendHead, BroadcasterEnvelope, BroadcasterHeartbeat, BroadcasterPayload,
     BroadcasterProtocolMessage, BroadcasterProtocolSyncStatus, BroadcasterSnapshotChunk,
     BroadcasterSnapshotEnd, BroadcasterSnapshotPartition, BroadcasterSnapshotStart,
-    BroadcasterStateDelta, BroadcasterStateEntry, BroadcasterUpdateMessage, ProtocolStateHeads,
-    RawResidueGrowth,
+    BroadcasterStateEntry, BroadcasterUpdateMessage, ProtocolStateHeads, RawResidueGrowth,
 };
 use simulator_core::models::protocol::ProtocolKind;
 
@@ -1623,44 +1622,21 @@ fn apply_update_message(
         partition_state.block_number = Some(partition.block_number);
         partition_state.sync_statuses = partition.sync_statuses.clone();
 
+        let applied = apply_book_update(&mut partition_state.states, partition);
+        assert!(
+            applied.is_ok(),
+            "staged broadcaster update does not apply: {applied:?}"
+        );
+
         for entry in &partition.new_pairs {
             guard
                 .known_backends
                 .insert(entry.component_id.clone(), partition.backend);
-            partition_state
-                .states
-                .insert(entry.component_id.clone(), entry.clone());
-        }
-
-        for delta in &partition.updated_states {
-            apply_state_delta(partition.backend, partition_state, delta);
         }
 
         for removed in &partition.removed_pairs {
             guard.known_backends.remove(&removed.component_id);
-            partition_state.states.remove(&removed.component_id);
         }
-    }
-}
-
-fn apply_state_delta(
-    backend: BroadcasterBackend,
-    partition_state: &mut BroadcasterPartitionState,
-    delta: &BroadcasterStateDelta,
-) {
-    assert_eq!(
-        delta.backend, backend,
-        "staged broadcaster delta backend mismatch for {}",
-        delta.component_id
-    );
-    assert!(
-        partition_state.states.contains_key(&delta.component_id),
-        "staged broadcaster delta missing tracked state for {} on backend {}",
-        delta.component_id,
-        backend
-    );
-    if let Some(existing) = partition_state.states.get_mut(&delta.component_id) {
-        existing.state = delta.state.clone();
     }
 }
 
