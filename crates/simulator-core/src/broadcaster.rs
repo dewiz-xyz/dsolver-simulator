@@ -16,11 +16,13 @@ use tycho_simulation::{
 
 use crate::models::protocol::ProtocolKind;
 
+mod book_state;
 mod raw_state;
 mod redis_streams;
 mod snapshot_reassembly;
 mod state_wire;
 
+pub use book_state::{apply_book_update, BookStateError};
 pub use raw_state::{
     apply_raw_protocol_messages, fold_account_update_into_snapshot, merge_shared_vm_accounts,
     raw_residue_entry_count, RawCompactionStats, RawResidueGrowth, RawStateError,

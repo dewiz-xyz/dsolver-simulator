@@ -582,15 +582,20 @@ pub struct RangeGap {
 }
 
 impl RangeGap {
-    /// A gap with RFQ time bounds and no block bounds lost only RFQ updates, the same
-    /// rule coverage applies to a block backend.
-    pub fn rfq_only(&self) -> bool {
-        self.from_block.is_none()
+    /// Whether a read of `backends` loses messages to the gap. A gap with
+    /// observation time bounds and no block bounds lost only book updates, as
+    /// coverage reads it, so a read without books loses nothing to it.
+    pub fn affects(&self, backends: &[Backend]) -> bool {
+        let books_only = self.from_block.is_none()
             && self.to_block_inclusive.is_none()
             && self
                 .from_observed_at_ms
                 .zip(self.to_observed_at_ms)
-                .is_some_and(|(from, to)| from <= to)
+                .is_some_and(|(from, to)| from <= to);
+        !books_only
+            || backends
+                .iter()
+                .any(|backend| backend.uses_observation_time())
     }
 }
 
@@ -4967,5 +4972,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn gap(blocks: Option<(u64, u64)>, observed: Option<(u64, u64)>) -> RangeGap {
+        RangeGap {
+            kind: RangeGapKind::Recorded,
+            generation: Some(1),
+            from_message_seq: Some(10),
+            to_message_seq: Some(10),
+            from_position: None,
+            to_position: None,
+            from_block: blocks.map(|(from, _)| from),
+            to_block_inclusive: blocks.map(|(_, to)| to),
+            from_observed_at_ms: observed.map(|(from, _)| from),
+            to_observed_at_ms: observed.map(|(_, to)| to),
+            reason: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_gap_that_lost_only_book_updates_affects_only_a_read_with_books() {
+        let books_only = gap(None, Some((1_000, 1_000)));
+        let blocks = gap(Some((100, 101)), None);
+
+        assert!(!books_only.affects(&[Backend::Native]));
+        assert!(!books_only.affects(&[Backend::Native, Backend::Vm]));
+        assert!(books_only.affects(&[Backend::Native, Backend::Rfq]));
+        assert!(books_only.affects(&[Backend::PropAmm]));
+        assert!(blocks.affects(&[Backend::Native]));
+        assert!(blocks.affects(&[Backend::Rfq]));
     }
 }
