@@ -225,10 +225,10 @@ native_protocols = [
     "ekubo_v3",
     "erc4626",
 ]
-broadcaster_only_native_protocols = ["uniswap_v4", "uniswap_v4_hooks", "ring_swap_v2", "sky", "lido_v4", "etherfi", "aero_basic", "aero_cl"]
+broadcaster_only_native_protocols = ["uniswap_v4", "ring_swap_v2", "sky", "lido_v4", "etherfi", "aero_basic", "aero_cl"]
 # Balancer V2/V3 are intentionally disabled.
-vm_protocols = ["vm:curve", "vm:maverick_v2"]
-broadcaster_only_vm_protocols = ["vm:liquidityparty"]
+# uniswap_v4_hooks and the VM protocols are disabled. Their state would be most of the startup snapshot.
+vm_protocols = []
 # Ethereum v4 is broadcast-only until one guarded simulator subscription can retain the VM set.
 # TODO: Liquorice simulation is wired, but our current router doesn't support it. We'll revisit it in the future.
 rfq_protocols = ["rfq:bebop", "rfq:native", "rfq:metric", "rfq:hashflow"]
