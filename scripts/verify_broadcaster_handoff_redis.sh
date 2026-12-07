@@ -66,4 +66,7 @@ redis_port="${redis_address##*:}"
   cargo test --locked -p rpc \
     api::broadcaster::tests::base_reader_bootstraps_and_replays_metric_books \
     -- --ignored --exact --nocapture
+  cargo test --locked -p rpc \
+    api::broadcaster::tests::base_reader_follows_bebop_through_an_outage_and_rejoin \
+    -- --ignored --exact --nocapture
 )

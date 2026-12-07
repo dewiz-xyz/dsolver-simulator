@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     sync::Arc,
     time::Duration,
 };
@@ -13,7 +14,8 @@ use futures::{
     Stream, StreamExt,
 };
 use simulator_core::models::protocol::ProtocolKind;
-use tracing::warn;
+use tokio::time::Instant;
+use tracing::{info, warn};
 use tycho_simulation::{
     book::{
         quote_tokens::usd_stablecoins_for_chain, BookFeedConfig, BookFeedEvent, BookFeedStream,
@@ -25,18 +27,34 @@ use tycho_simulation::{
         bebop::feed::BebopFeedBuilder, hashflow::feed::HashflowFeedBuilder,
         liquorice::feed::LiquoriceFeedBuilder, native::feed::NativeFeedBuilder,
     },
-    tycho_common::models::Chain,
+    tycho_common::{models::Chain, Bytes},
 };
 
-use super::stream_builder::{
-    RFQConfig, RFQTokenStores, LIQUORICE_QUOTE_EXPIRY_SECS, RFQ_QUOTE_TIMEOUT,
+use super::{
+    rfq_tokens::RfqProviderTokens,
+    stream_builder::{RFQConfig, LIQUORICE_QUOTE_EXPIRY_SECS, RFQ_QUOTE_TIMEOUT},
 };
 use crate::broadcaster::redis_publisher::current_time_ms;
 
 type StreamError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+const DIRECT_BOOK_PROVIDERS: [&str; 5] = [
+    "rfq:bebop",
+    "rfq:hashflow",
+    "rfq:liquorice",
+    "rfq:native",
+    "rfq:metric",
+];
+
+/// How long a provider waits before it starts its feed again.
+const PROVIDER_RESTART_DELAY: Duration = Duration::from_secs(5);
+
+/// A provider that stays down warns on its first failed start and then once every
+/// this many, which is about once a minute.
+const UNAVAILABLE_WARNING_INTERVAL: u32 = 12;
+
 pub async fn build_rfq_stream(
-    token_stores: RFQTokenStores,
+    provider_tokens: RfqProviderTokens,
     chain: Chain,
     protocols: &[ProtocolKind],
     config: RFQConfig,
@@ -56,7 +74,7 @@ pub async fn build_rfq_stream(
             super::titan_stream::build_titan_stream(
                 chain,
                 protocols,
-                token_stores.tokens.snapshot().await,
+                provider_tokens.tycho().await,
             )?
             .map(Ok)
             .boxed(),
@@ -68,114 +86,180 @@ pub async fn build_rfq_stream(
     );
     for kind in protocols.iter().filter(|kind| kind.titan_venue().is_none()) {
         let protocol = kind.as_str();
-        let tokens = match protocol {
-            "rfq:bebop" => token_stores.bebop.snapshot().await,
-            "rfq:hashflow" => token_stores.hashflow.snapshot().await,
-            "rfq:liquorice" => token_stores.liquorice.snapshot().await,
-            "rfq:native" | "rfq:metric" => token_stores.tokens.snapshot().await,
-            other => bail!("Unknown RFQ protocol in chain profile: {other}"),
-        };
-        let book_config = BookFeedConfig {
-            chain,
-            tokens: Arc::new(tokens),
-            min_tvl_usd: config.min_tvl_usd,
-        };
+        if !DIRECT_BOOK_PROVIDERS.contains(&protocol) {
+            bail!("Unknown RFQ protocol in chain profile: {protocol}");
+        }
+        let provider_tokens = provider_tokens.clone();
         let config = config.clone();
         let quote_tokens = Arc::clone(&quote_tokens);
+        // The token request belongs to the start, so a provider whose list is
+        // unreachable keeps retrying by itself and the others publish meanwhile.
         let start = move || {
-            let feed = match protocol {
-                "rfq:bebop" => BookFeedStream::spawn(
-                    protocol,
-                    BebopFeedBuilder::new(
-                        book_config.clone(),
-                        Arc::clone(&quote_tokens),
-                        config.bebop_key.clone(),
-                    )
-                    .quote_timeout(RFQ_QUOTE_TIMEOUT)
-                    .build()?,
-                ),
-                "rfq:hashflow" => BookFeedStream::spawn(
-                    protocol,
-                    HashflowFeedBuilder::new(
-                        book_config.clone(),
-                        Arc::clone(&quote_tokens),
-                        config.hashflow_user.clone(),
-                        config.hashflow_key.clone(),
-                    )
-                    .quote_timeout(RFQ_QUOTE_TIMEOUT)
-                    .build()?,
-                ),
-                "rfq:liquorice" => BookFeedStream::spawn(
-                    protocol,
-                    LiquoriceFeedBuilder::new(
-                        book_config.clone(),
-                        Arc::clone(&quote_tokens),
-                        config.liquorice_user.clone(),
-                        config.liquorice_key.clone(),
-                    )
-                    .quote_timeout(RFQ_QUOTE_TIMEOUT)
-                    .quote_expiry_secs(LIQUORICE_QUOTE_EXPIRY_SECS)
-                    .build()?,
-                ),
-                "rfq:native" => BookFeedStream::spawn(
-                    protocol,
-                    NativeFeedBuilder::new(
-                        book_config.clone(),
-                        Arc::clone(&quote_tokens),
-                        config.native_key.clone(),
-                    )
-                    .quote_timeout(RFQ_QUOTE_TIMEOUT)
-                    .build()?,
-                ),
-                "rfq:metric" => BookFeedStream::spawn(
-                    protocol,
-                    MetricFeedBuilder::new(book_config.clone(), config.metric_key.clone())
-                        .build()?,
-                ),
-                other => bail!("Unknown RFQ provider: {other}"),
-            };
-            Ok(feed)
+            let provider_tokens = provider_tokens.clone();
+            let config = config.clone();
+            let quote_tokens = Arc::clone(&quote_tokens);
+            async move {
+                let tokens = provider_tokens.for_provider(protocol).await?;
+                let book_config = BookFeedConfig {
+                    chain,
+                    tokens: Arc::new(tokens),
+                    min_tvl_usd: config.min_tvl_usd,
+                };
+                spawn_provider_feed(protocol, book_config, quote_tokens, &config)
+            }
         };
-        streams.push(provider_updates(protocol, start)?);
+        streams.push(provider_updates(protocol, PROVIDER_RESTART_DELAY, start));
     }
     Ok(stream::select_all(streams).boxed())
 }
 
-/// A terminal event withdraws this provider's books. Rebuild only its feed so
-/// other providers keep their published pair IDs and can still withdraw them.
-fn provider_updates<S>(
+fn spawn_provider_feed(
+    protocol: &str,
+    book_config: BookFeedConfig,
+    quote_tokens: Arc<HashSet<Bytes>>,
+    config: &RFQConfig,
+) -> Result<BookFeedStream> {
+    let feed = match protocol {
+        "rfq:bebop" => BookFeedStream::spawn(
+            protocol,
+            BebopFeedBuilder::new(book_config, quote_tokens, config.bebop_key.clone())
+                .quote_timeout(RFQ_QUOTE_TIMEOUT)
+                .build()?,
+        ),
+        "rfq:hashflow" => BookFeedStream::spawn(
+            protocol,
+            HashflowFeedBuilder::new(
+                book_config,
+                quote_tokens,
+                config.hashflow_user.clone(),
+                config.hashflow_key.clone(),
+            )
+            .quote_timeout(RFQ_QUOTE_TIMEOUT)
+            .build()?,
+        ),
+        "rfq:liquorice" => BookFeedStream::spawn(
+            protocol,
+            LiquoriceFeedBuilder::new(
+                book_config,
+                quote_tokens,
+                config.liquorice_user.clone(),
+                config.liquorice_key.clone(),
+            )
+            .quote_timeout(RFQ_QUOTE_TIMEOUT)
+            .quote_expiry_secs(LIQUORICE_QUOTE_EXPIRY_SECS)
+            .build()?,
+        ),
+        "rfq:native" => BookFeedStream::spawn(
+            protocol,
+            NativeFeedBuilder::new(book_config, quote_tokens, config.native_key.clone())
+                .quote_timeout(RFQ_QUOTE_TIMEOUT)
+                .build()?,
+        ),
+        "rfq:metric" => BookFeedStream::spawn(
+            protocol,
+            MetricFeedBuilder::new(book_config, config.metric_key.clone()).build()?,
+        ),
+        other => bail!("Unknown RFQ provider: {other}"),
+    };
+    Ok(feed)
+}
+
+/// Runs one provider by itself: start its feed, publish its books, and start again
+/// after the feed ends. A failed start is retried here and yields nothing, so the
+/// other providers keep their published pair IDs and can still withdraw them. A
+/// terminal event withdraws only this provider's books.
+fn provider_updates<S, F>(
     provider: &'static str,
-    start: impl Fn() -> Result<S> + Send + 'static,
-) -> Result<BoxStream<'static, Result<Update, StreamError>>>
+    restart_delay: Duration,
+    start: impl Fn() -> F + Send + 'static,
+) -> BoxStream<'static, Result<Update, StreamError>>
 where
     S: Stream<Item = BookFeedEvent> + Send + Unpin + 'static,
+    F: Future<Output = Result<S>> + Send + 'static,
 {
-    let first = start()?;
-    let events = stream::unfold((Some(first), start), move |(feed, start)| async move {
-        let mut feed = match feed {
-            Some(feed) => feed,
-            None => loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                match start() {
-                    Ok(feed) => break feed,
-                    Err(error) => warn!(%provider, %error, "Could not restart RFQ provider"),
+    let events = stream::unfold(
+        (None::<S>, start, ProviderOutage::default(), false),
+        move |(feed, start, mut outage, mut restarting)| async move {
+            let mut feed = match feed {
+                Some(feed) => feed,
+                None => loop {
+                    if restarting {
+                        tokio::time::sleep(restart_delay).await;
+                    }
+                    restarting = true;
+                    match start().await {
+                        Ok(feed) => break feed,
+                        Err(error) => outage.start_failed(provider, &error),
+                    }
+                },
+            };
+            let (snapshot, next) = match feed.next().await {
+                Some(BookFeedEvent::Published(snapshot)) => {
+                    outage.book_published(provider, snapshot.books.iter().count());
+                    (Some(snapshot), Some(feed))
                 }
-            },
-        };
-        let (snapshot, next) = match feed.next().await {
-            Some(BookFeedEvent::Published(snapshot)) => (Some(snapshot), Some(feed)),
-            Some(BookFeedEvent::Withdrawn) => (None, Some(feed)),
-            terminal => {
-                warn!(%provider, ?terminal, "RFQ provider ended; withdrawing its books before reconnecting");
-                (None, None)
-            }
-        };
-        Some((snapshot, (next, start)))
-    });
+                Some(BookFeedEvent::Withdrawn) => (None, Some(feed)),
+                terminal => {
+                    warn!(%provider, ?terminal, "RFQ provider ended; withdrawing its books before reconnecting");
+                    outage.feed_ended();
+                    (None, None)
+                }
+            };
+            Some((snapshot, (next, start, outage, restarting)))
+        },
+    );
     let mut books = ProviderBooks::default();
-    Ok(events
+    events
         .filter_map(move |snapshot| ready(books.replace(provider, snapshot).map(Ok)))
-        .boxed())
+        .boxed()
+}
+
+/// Tracks one provider's outage so the log has a start, a periodic reminder and an
+/// end, without a line for every retry.
+#[derive(Default)]
+struct ProviderOutage {
+    since: Option<Instant>,
+    failed_starts: u32,
+}
+
+impl ProviderOutage {
+    fn start_failed(&mut self, provider: &str, error: &anyhow::Error) {
+        self.since.get_or_insert_with(Instant::now);
+        self.failed_starts = self.failed_starts.saturating_add(1);
+        if self.failed_starts == 1
+            || self
+                .failed_starts
+                .is_multiple_of(UNAVAILABLE_WARNING_INTERVAL)
+        {
+            warn!(
+                event = "rfq_provider_unavailable",
+                %provider,
+                failed_starts = self.failed_starts,
+                %error,
+                "RFQ provider could not start; it publishes no books while the others continue"
+            );
+        }
+    }
+
+    fn feed_ended(&mut self) {
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    /// The provider counts as back only once it publishes a book of its own.
+    fn book_published(&mut self, provider: &str, pairs: usize) {
+        let Some(since) = self.since.take() else {
+            return;
+        };
+        info!(
+            event = "rfq_provider_recovered",
+            %provider,
+            failed_starts = self.failed_starts,
+            unavailable_ms = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
+            pairs,
+            "RFQ provider is publishing books again"
+        );
+        self.failed_starts = 0;
+    }
 }
 
 #[derive(Default)]
@@ -234,8 +318,17 @@ impl ProviderBooks {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test fixtures and assertions")]
 mod tests {
+    use std::str::FromStr;
+
+    use futures::channel::mpsc;
+
     use super::*;
     use crate::broadcaster::state::BroadcasterSnapshotCache;
+    use crate::models::tokens::TokenStore;
+    use crate::services::rfq_tokens::{
+        test_support::{TokenEndpoint, TokenEndpointReply, BASE_TOKEN_ADDRESS},
+        RfqProviderTokensConfig,
+    };
     use chrono::NaiveDateTime;
     use num_bigint::BigUint;
     use serde_json::json;
@@ -484,7 +577,7 @@ mod tests {
         use tycho_simulation::book::BookFeedOutcome;
         let attempts = Arc::new(AtomicUsize::new(0));
         let starts = attempts.clone();
-        let mut native = provider_updates("rfq:native", move || {
+        let mut native = provider_updates("rfq:native", PROVIDER_RESTART_DELAY, move || {
             let id = starts.fetch_add(1, Ordering::SeqCst);
             let mut events = Vec::new();
             if id > 0 {
@@ -494,10 +587,10 @@ mod tests {
                 )])));
             }
             events.push(BookFeedEvent::Ended(BookFeedOutcome::RanOut));
-            Ok(stream::iter(events))
-        })?;
-        let mut peer = provider_updates("rfq:bebop", || {
-            Ok(stream::iter([
+            ready(Ok(stream::iter(events)))
+        });
+        let mut peer = provider_updates("rfq:bebop", PROVIDER_RESTART_DELAY, || {
+            ready(Ok(stream::iter([
                 BookFeedEvent::Published(snapshot(vec![
                     book("rfq:bebop", 4),
                     book("rfq:bebop", 5),
@@ -505,8 +598,8 @@ mod tests {
                 BookFeedEvent::Published(snapshot(vec![book("rfq:bebop", 5)])),
                 BookFeedEvent::Withdrawn,
                 BookFeedEvent::Published(snapshot(vec![book("rfq:bebop", 5)])),
-            ]))
-        })?;
+            ])))
+        });
         assert_eq!(peer.next().await.unwrap().unwrap().new_pairs.len(), 2);
         assert_eq!(native.next().await.unwrap().unwrap().new_pairs.len(), 1);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
@@ -516,6 +609,193 @@ mod tests {
         assert_eq!(peer.next().await.unwrap().unwrap().new_pairs.len(), 1);
         assert_eq!(native.next().await.unwrap().unwrap().new_pairs.len(), 1);
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    const TEST_RESTART_DELAY: Duration = Duration::from_millis(20);
+    const TEST_TOKEN_TIMEOUT: Duration = Duration::from_millis(100);
+
+    fn bebop_tokens(endpoint: &TokenEndpoint) -> Result<RfqProviderTokens> {
+        RfqProviderTokens::new(RfqProviderTokensConfig {
+            tokens: Arc::new(TokenStore::local_only(
+                HashMap::new(),
+                Chain::Base,
+                TEST_TOKEN_TIMEOUT,
+            )),
+            chain: Chain::Base,
+            token_refresh_timeout: TEST_TOKEN_TIMEOUT,
+            protocols: &[ProtocolKind::Bebop],
+            bebop_url: &endpoint.url,
+            hashflow_filename: "",
+            liquorice_url: None,
+            liquorice_user: "",
+            liquorice_key: "",
+        })
+    }
+
+    /// Bebop's real token request in front of a scripted book feed. The feed is
+    /// handed out once, on the first start whose token list loads.
+    fn bebop_updates(
+        tokens: RfqProviderTokens,
+        feed: mpsc::UnboundedReceiver<BookFeedEvent>,
+    ) -> BoxStream<'static, Result<Update, StreamError>> {
+        let feed = Arc::new(std::sync::Mutex::new(Some(feed)));
+        provider_updates("rfq:bebop", TEST_RESTART_DELAY, move || {
+            let tokens = tokens.clone();
+            let feed = Arc::clone(&feed);
+            async move {
+                let loaded = tokens.for_provider("rfq:bebop").await?;
+                let weth = Bytes::from_str(BASE_TOKEN_ADDRESS)?;
+                if !loaded.contains_key(&weth) {
+                    bail!("the feed must start with the tokens Bebop just listed");
+                }
+                feed.lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| anyhow!("the scripted Bebop feed was already started"))
+            }
+        })
+    }
+
+    /// Polls the merged providers the way the stream supervisor does and hands
+    /// each update to the test.
+    fn drive(
+        providers: Vec<BoxStream<'static, Result<Update, StreamError>>>,
+    ) -> (mpsc::UnboundedReceiver<Update>, tokio::task::JoinHandle<()>) {
+        let (updates, received) = mpsc::unbounded();
+        let driver = tokio::spawn(async move {
+            let mut merged = stream::select_all(providers);
+            while let Some(Ok(update)) = merged.next().await {
+                if updates.unbounded_send(update).is_err() {
+                    return;
+                }
+            }
+        });
+        (received, driver)
+    }
+
+    async fn next_update(updates: &mut mpsc::UnboundedReceiver<Update>) -> Result<Update> {
+        tokio::time::timeout(Duration::from_secs(5), updates.next())
+            .await?
+            .ok_or_else(|| anyhow!("the provider streams ended"))
+    }
+
+    async fn wait_for_requests(endpoint: &TokenEndpoint, at_least: usize) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while endpoint.requests() < at_least {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    fn pair_ids(pairs: &HashMap<String, ProtocolComponent>) -> Vec<String> {
+        let mut ids: Vec<_> = pairs.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    fn pair_id(id: u8) -> String {
+        Bytes::from([id; 20]).to_string()
+    }
+
+    #[tokio::test]
+    async fn bebop_outage_leaves_peers_publishing_until_bebop_rejoins() -> Result<()> {
+        let endpoint = TokenEndpoint::spawn(TokenEndpointReply::Hang).await?;
+        let (bebop_feed, bebop_events) = mpsc::unbounded();
+        let (native_feed, native_events) = mpsc::unbounded();
+        let native_events = Arc::new(std::sync::Mutex::new(Some(native_events)));
+        let native = provider_updates("rfq:native", TEST_RESTART_DELAY, move || {
+            ready(
+                native_events
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| anyhow!("the scripted Native feed was already started")),
+            )
+        });
+        let (mut updates, driver) = drive(vec![
+            bebop_updates(bebop_tokens(&endpoint)?, bebop_events),
+            native,
+        ]);
+
+        // Bebop's token request is still pending when Native publishes.
+        native_feed.unbounded_send(BookFeedEvent::Published(snapshot(vec![book(
+            "rfq:native",
+            3,
+        )])))?;
+        assert_eq!(
+            pair_ids(&next_update(&mut updates).await?.new_pairs),
+            [pair_id(3)]
+        );
+
+        // The pending request times out, then Bebop answers 521 and a broken list.
+        endpoint.set_reply(TokenEndpointReply::OriginDown);
+        wait_for_requests(&endpoint, 3).await?;
+        endpoint.set_reply(TokenEndpointReply::InvalidBody);
+        let seen = endpoint.requests();
+        wait_for_requests(&endpoint, seen + 2).await?;
+        native_feed.unbounded_send(BookFeedEvent::Published(snapshot(vec![
+            book("rfq:native", 3),
+            book("rfq:native", 7),
+        ])))?;
+        assert_eq!(
+            pair_ids(&next_update(&mut updates).await?.new_pairs),
+            [pair_id(7)]
+        );
+
+        // The list comes back. Bebop is still absent until its feed publishes.
+        endpoint.set_reply(TokenEndpointReply::BaseToken);
+        bebop_feed.unbounded_send(BookFeedEvent::Published(snapshot(vec![
+            book("rfq:bebop", 4),
+            book("rfq:bebop", 5),
+        ])))?;
+        let joined = next_update(&mut updates).await?;
+        assert_eq!(pair_ids(&joined.new_pairs), [pair_id(4), pair_id(5)]);
+        assert!(joined.removed_pairs.is_empty());
+        let requests_after_start = endpoint.requests();
+
+        bebop_feed.unbounded_send(BookFeedEvent::Withdrawn)?;
+        let withdrawn = next_update(&mut updates).await?;
+        assert_eq!(pair_ids(&withdrawn.removed_pairs), [pair_id(4), pair_id(5)]);
+
+        // Rejoining publishes the current book only. Pair 4 stays withdrawn.
+        bebop_feed.unbounded_send(BookFeedEvent::Published(snapshot(vec![
+            book("rfq:bebop", 5),
+            book("rfq:bebop", 6),
+        ])))?;
+        let rejoined = next_update(&mut updates).await?;
+        assert_eq!(pair_ids(&rejoined.new_pairs), [pair_id(5), pair_id(6)]);
+        assert!(rejoined.removed_pairs.is_empty());
+
+        // Native kept its own pairs through all of it and still withdraws them.
+        native_feed.unbounded_send(BookFeedEvent::Withdrawn)?;
+        assert_eq!(
+            pair_ids(&next_update(&mut updates).await?.removed_pairs),
+            [pair_id(3), pair_id(7)]
+        );
+        assert_eq!(endpoint.requests(), requests_after_start);
+        driver.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_the_stream_stops_a_provider_that_is_still_retrying() -> Result<()> {
+        let endpoint = TokenEndpoint::spawn(TokenEndpointReply::OriginDown).await?;
+        let (_bebop_feed, bebop_events) = mpsc::unbounded();
+        let (mut updates, driver) =
+            drive(vec![bebop_updates(bebop_tokens(&endpoint)?, bebop_events)]);
+        wait_for_requests(&endpoint, 3).await?;
+
+        // The supervisor drops the stream when it replaces it or shuts down.
+        driver.abort();
+        assert!(driver.await.is_err_and(|error| error.is_cancelled()));
+        let requests_when_dropped = endpoint.requests();
+        tokio::time::sleep(TEST_RESTART_DELAY * 10).await;
+
+        assert_eq!(endpoint.requests(), requests_when_dropped);
+        assert!(updates.next().await.is_none());
         Ok(())
     }
 
@@ -546,8 +826,6 @@ mod tests {
     }
 
     async fn live_book_broadcast(chain: Chain, protocols: &[ProtocolKind]) -> Result<()> {
-        use crate::models::tokens::TokenStore;
-        use std::{collections::HashSet, str::FromStr, time::Duration};
         let addresses = match chain {
             Chain::Base => [
                 ("0x4200000000000000000000000000000000000006", "WETH", 18),
@@ -584,12 +862,20 @@ mod tests {
             Duration::from_secs(1),
         ));
         let mut stream = build_rfq_stream(
-            RFQTokenStores {
-                tokens: store.clone(),
-                bebop: store.clone(),
-                hashflow: store.clone(),
-                liquorice: store,
-            },
+            RfqProviderTokens::new(RfqProviderTokensConfig {
+                tokens: store,
+                chain,
+                token_refresh_timeout: Duration::from_secs(1),
+                protocols,
+                bebop_url: "",
+                hashflow_filename: concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../hashflow_supported_tokens.csv"
+                ),
+                liquorice_url: None,
+                liquorice_user: "",
+                liquorice_key: "",
+            })?,
             chain,
             protocols,
             RFQConfig {
