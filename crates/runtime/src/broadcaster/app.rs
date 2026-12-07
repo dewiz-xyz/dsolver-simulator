@@ -31,9 +31,9 @@ use crate::memory::maybe_log_memory_snapshot;
 use crate::metrics::emit_broadcaster_health_snapshot;
 use crate::models::stream_health::StreamHealth;
 use crate::models::tokens::{TokenStore, TokenStoreError};
-use crate::services::rfq_tokens::{load_rfq_token_stores, RfqTokenStoreConfig};
+use crate::services::rfq_tokens::{RfqProviderTokens, RfqProviderTokensConfig};
 use crate::services::stream_builder::{
-    build_broadcaster_raw_stream, build_rfq_stream, BroadcasterProtocols, RFQConfig, RFQTokenStores,
+    build_broadcaster_raw_stream, build_rfq_stream, BroadcasterProtocols, RFQConfig,
 };
 use crate::stream::{
     run_broadcaster_raw_stream_once, supervise_broadcaster_stream, BroadcasterRecoveryConfig,
@@ -419,23 +419,14 @@ pub async fn build_broadcaster_service() -> Result<BroadcasterServiceParts> {
             Arc::clone(&publication_gate),
             recovery_retry_backoff,
         );
-        let rfq_token_stores = load_rfq_token_stores(RfqTokenStoreConfig {
-            tokens: Arc::clone(&tokens),
-            chain,
-            token_refresh_timeout: Duration::from_millis(config.token_refresh_timeout_ms),
-            protocols: &config.chain_profile.broadcaster_rfq_protocols(),
-            bebop_url: &config.bebop_url,
-            hashflow_filename: &config.hashflow_filename,
-            liquorice_url: config.liquorice_url.as_deref(),
-            liquorice_user: &config.liquorice_user,
-            liquorice_key: &config.liquorice_key,
-        })
-        .await?;
+        // No RFQ provider is contacted before the on-chain feed starts. Each
+        // provider requests its own token list when its feed starts.
+        let rfq_provider_tokens = rfq_provider_tokens(&config, Arc::clone(&tokens))?;
         supervisors.push(spawn_broadcaster_rfq_stream_task(
             &config,
             supervisor_cfg.clone(),
             service.clone(),
-            rfq_token_stores,
+            rfq_provider_tokens,
             stop.clone(),
         ));
         Some(service)
@@ -754,16 +745,27 @@ fn spawn_broadcaster_stream_task(
     })
 }
 
-fn spawn_broadcaster_rfq_stream_task(
+/// Reads local RFQ token configuration. This stays synchronous on purpose: it runs
+/// before the on-chain feed is spawned, so it must not wait on a provider.
+fn rfq_provider_tokens(
     config: &BroadcasterConfig,
-    supervisor_cfg: StreamSupervisorConfig,
-    service: BroadcasterServiceState,
-    token_stores: RFQTokenStores,
-    stop: CancellationToken,
-) -> tokio::task::JoinHandle<Result<()>> {
-    let chain = config.chain_profile.chain;
-    let protocols = config.chain_profile.broadcaster_rfq_protocols();
-    let rfq_config = RFQConfig {
+    tokens: Arc<TokenStore>,
+) -> Result<RfqProviderTokens> {
+    RfqProviderTokens::new(RfqProviderTokensConfig {
+        tokens,
+        chain: config.chain_profile.chain,
+        token_refresh_timeout: Duration::from_millis(config.token_refresh_timeout_ms),
+        protocols: &config.chain_profile.broadcaster_rfq_protocols(),
+        bebop_url: &config.bebop_url,
+        hashflow_filename: &config.hashflow_filename,
+        liquorice_url: config.liquorice_url.as_deref(),
+        liquorice_user: &config.liquorice_user,
+        liquorice_key: &config.liquorice_key,
+    })
+}
+
+fn rfq_config(config: &BroadcasterConfig) -> RFQConfig {
+    RFQConfig {
         native_key: config.native_key.clone(),
         metric_key: config.metric_key.clone(),
         min_tvl_usd: config.rfq_min_tvl_usd,
@@ -772,17 +774,31 @@ fn spawn_broadcaster_rfq_stream_task(
         hashflow_key: config.hashflow_key.clone(),
         liquorice_user: config.liquorice_user.clone(),
         liquorice_key: config.liquorice_key.clone(),
-    };
+    }
+}
+
+fn spawn_broadcaster_rfq_stream_task(
+    config: &BroadcasterConfig,
+    supervisor_cfg: StreamSupervisorConfig,
+    service: BroadcasterServiceState,
+    provider_tokens: RfqProviderTokens,
+    stop: CancellationToken,
+) -> tokio::task::JoinHandle<Result<()>> {
+    let chain = config.chain_profile.chain;
+    let protocols = config.chain_profile.broadcaster_rfq_protocols();
+    let rfq_config = rfq_config(config);
     let health = Arc::new(StreamHealth::new());
 
     tokio::spawn(async move {
         info!("Starting broadcaster RFQ stream supervisor...");
         supervise_broadcaster_stream(
             move || {
-                let token_stores = token_stores.clone();
+                let provider_tokens = provider_tokens.clone();
                 let protocols = protocols.clone();
                 let rfq_config = rfq_config.clone();
-                async move { build_rfq_stream(token_stores, chain, &protocols, rfq_config).await }
+                async move {
+                    build_rfq_stream(provider_tokens, chain, &protocols, rfq_config).await
+                }
             },
             health,
             supervisor_cfg,
@@ -1107,20 +1123,25 @@ fn spawn_state_history_checkpoint_task(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
 
+    use futures::StreamExt;
     use simulator_core::broadcaster::BroadcasterBackend;
     use simulator_core::models::protocol::ProtocolKind;
     use tokio_util::sync::CancellationToken;
     use tycho_simulation::tycho_common::models::Chain;
 
     use super::{
-        raw_configured_backends, rfq_configured_backends,
-        validate_retained_history_decoder_profile, BroadcasterTasks,
+        build_rfq_stream, raw_configured_backends, rfq_config, rfq_configured_backends,
+        rfq_provider_tokens, validate_retained_history_decoder_profile, BroadcasterTasks,
     };
     use crate::config::{BroadcasterConfig, BroadcasterTuning, ChainProfile, MemoryConfig};
+    use crate::models::tokens::TokenStore;
+    use crate::services::rfq_tokens::test_support::{TokenEndpoint, TokenEndpointReply};
 
     #[tokio::test]
     async fn stopping_tasks_waits_for_every_running_task() -> anyhow::Result<()> {
@@ -1306,6 +1327,40 @@ mod tests {
         config.enable_rfq_pools = false;
 
         assert_eq!(rfq_configured_backends(&config), None);
+    }
+
+    #[tokio::test]
+    async fn rfq_startup_does_not_wait_for_a_provider_token_list() -> anyhow::Result<()> {
+        let endpoint = TokenEndpoint::spawn(TokenEndpointReply::Hang).await?;
+        let mut config = test_config();
+        config.bebop_url.clone_from(&endpoint.url);
+        config.token_refresh_timeout_ms = 100;
+        let chain = config.chain_profile.chain;
+        let tokens = Arc::new(TokenStore::local_only(
+            HashMap::new(),
+            chain,
+            Duration::from_millis(config.token_refresh_timeout_ms),
+        ));
+
+        // The same two calls startup and the RFQ supervisor make, in that order.
+        let provider_tokens = rfq_provider_tokens(&config, tokens)?;
+        assert_eq!(endpoint.requests(), 0);
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(1),
+            build_rfq_stream(
+                provider_tokens,
+                chain,
+                &config.chain_profile.broadcaster_rfq_protocols(),
+                rfq_config(&config),
+            ),
+        )
+        .await??;
+
+        // Bebop is asked only once the stream is polled, and has nothing to publish.
+        let polled = tokio::time::timeout(Duration::from_millis(350), stream.next()).await;
+        assert!(polled.is_err());
+        assert_eq!(endpoint.requests(), 1);
+        Ok(())
     }
 
     #[test]

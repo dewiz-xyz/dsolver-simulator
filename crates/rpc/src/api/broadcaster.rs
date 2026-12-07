@@ -534,44 +534,107 @@ mod tests {
         Ok(())
     }
 
+    /// A Base broadcaster on a real Redis: one on-chain service and one book
+    /// service, both still passive so a test can seed them before promotion.
+    struct BaseBookBroadcaster {
+        raw: BroadcasterServiceState,
+        books: BroadcasterServiceState,
+        publisher: Arc<BroadcasterRedisPublisher>,
+        listener: tokio::net::TcpListener,
+        redis_url: String,
+    }
+
+    impl BaseBookBroadcaster {
+        async fn start(redis_url: &str, stream: &str) -> Result<Self> {
+            use runtime::broadcaster::redis_publisher::TokioRedisStreamWriter;
+            use BroadcasterBackend::{Native, PropAmm, Rfq};
+
+            let chain_id = Chain::Base.id();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let publisher = Arc::new(BroadcasterRedisPublisher::new(
+                BroadcasterRedisPublisherConfig {
+                    chain_id,
+                    stream_key: format!(
+                        "test:{stream}:{}:{}",
+                        std::process::id(),
+                        listener.local_addr()?.port()
+                    ),
+                    ..redis_publisher_config()
+                },
+                Arc::new(TokioRedisStreamWriter::connect(redis_url).await?),
+            ));
+            let gate = Arc::new(Mutex::new(()));
+            let service = |backends| {
+                BroadcasterServiceState::with_lifecycle_gate(
+                    8_388_608,
+                    BroadcasterSnapshotCache::new(chain_id, backends),
+                    BroadcasterUpstreamState::default(),
+                    publisher.clone(),
+                    gate.clone(),
+                )
+            };
+            let raw = service(vec![Native]);
+            let books = service(vec![Rfq, PropAmm]);
+            raw.mark_upstream_connected().await;
+            books.mark_upstream_connected().await;
+            raw.apply_update(&market_update(Chain::Base, "uniswap_v2", "native-1", 10, 1))
+                .await?;
+            Ok(Self {
+                raw,
+                books,
+                publisher,
+                listener,
+                redis_url: redis_url.to_owned(),
+            })
+        }
+
+        fn services(&self) -> [BroadcasterServiceState; 2] {
+            [self.raw.clone(), self.books.clone()]
+        }
+
+        /// Promotes the broadcaster and connects a reader to its HTTP endpoint.
+        async fn serve(
+            self,
+        ) -> Result<(
+            broadcaster_replay_client::BroadcasterReplayClient,
+            tokio::task::JoinHandle<std::io::Result<()>>,
+        )> {
+            use broadcaster_replay_client::{BroadcasterReplayClient, BroadcasterReplayConfig};
+
+            BroadcasterServiceState::promote_when_ready(&self.services(), "active_writer_promoted")
+                .await?;
+            let address = self.listener.local_addr()?;
+            let app = create_broadcaster_router(BroadcasterAppState::with_snapshot_session_ttl(
+                self.raw,
+                Some(self.books),
+                token_store(vec![], "http://127.0.0.1:1".into(), Chain::Base),
+                Chain::Base.id(),
+                Duration::from_secs(300),
+                self.publisher,
+            ));
+            let listener = self.listener;
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let client = BroadcasterReplayClient::connect(BroadcasterReplayConfig {
+                broadcaster_url: format!("http://{address}"),
+                redis_url: self.redis_url,
+                block_ms: 100,
+                read_count: 16,
+                request_timeout: Duration::from_secs(5),
+            })
+            .await?;
+            Ok((client, server))
+        }
+    }
+
     async fn verify_metric_bootstrap(redis_url: &str, initial_head: u64) -> Result<()> {
-        use broadcaster_replay_client::{
-            BroadcasterReplayClient, BroadcasterReplayConfig, ReplayCheckpoint, ReplayPoll,
-        };
-        use runtime::broadcaster::redis_publisher::TokioRedisStreamWriter;
-        use BroadcasterBackend::{Native, PropAmm, Rfq};
+        use broadcaster_replay_client::{ReplayCheckpoint, ReplayPoll};
+        use BroadcasterBackend::{PropAmm, Rfq};
 
         let chain_id = Chain::Base.id();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let publisher = Arc::new(BroadcasterRedisPublisher::new(
-            BroadcasterRedisPublisherConfig {
-                chain_id,
-                stream_key: format!(
-                    "test:metric:{}:{}:{initial_head}",
-                    std::process::id(),
-                    address.port()
-                ),
-                ..redis_publisher_config()
-            },
-            Arc::new(TokioRedisStreamWriter::connect(redis_url).await?),
-        ));
-        let gate = Arc::new(Mutex::new(()));
-        let service = |backends| {
-            BroadcasterServiceState::with_lifecycle_gate(
-                8_388_608,
-                BroadcasterSnapshotCache::new(chain_id, backends),
-                BroadcasterUpstreamState::default(),
-                publisher.clone(),
-                gate.clone(),
-            )
-        };
-        let raw = service(vec![Native]);
-        let books = service(vec![Rfq, PropAmm]);
-        raw.mark_upstream_connected().await;
-        books.mark_upstream_connected().await;
-        raw.apply_update(&market_update(Chain::Base, "uniswap_v2", "native-1", 10, 1))
-            .await?;
+        let broadcaster =
+            BaseBookBroadcaster::start(redis_url, &format!("metric:{initial_head}")).await?;
+        let books = broadcaster.books.clone();
+        let services = broadcaster.services();
         books
             .apply_update(&market_update(
                 Chain::Base,
@@ -590,25 +653,7 @@ mod tests {
                 )
                 .await?;
         }
-        let services = [raw.clone(), books.clone()];
-        BroadcasterServiceState::promote_when_ready(&services, "active_writer_promoted").await?;
-        let app = create_broadcaster_router(BroadcasterAppState::with_snapshot_session_ttl(
-            raw,
-            Some(books.clone()),
-            token_store(vec![], "http://127.0.0.1:1".into(), Chain::Base),
-            chain_id,
-            Duration::from_secs(300),
-            publisher,
-        ));
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let client = BroadcasterReplayClient::connect(BroadcasterReplayConfig {
-            broadcaster_url: format!("http://{address}"),
-            redis_url: redis_url.into(),
-            block_ms: 100,
-            read_count: 16,
-            request_timeout: Duration::from_secs(5),
-        })
-        .await?;
+        let (client, server) = broadcaster.serve().await?;
         let cold = client.bootstrap(chain_id).await?;
         assert_eq!(cold.backends()[&Rfq].states.len(), 1);
         assert!(cold.backends()[&PropAmm].states.is_empty());
@@ -657,6 +702,123 @@ mod tests {
         assert_eq!(removed.removed_pairs[0].component_id, "rfq:metric");
 
         Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable Redis provided through BROADCASTER_REDIS_HANDOFF_TEST_URL"]
+    async fn base_reader_follows_bebop_through_an_outage_and_rejoin() -> Result<()> {
+        use broadcaster_replay_client::{ReplayCheckpoint, ReplayPoll};
+        use BroadcasterBackend::{Native, PropAmm, Rfq};
+
+        let redis_url = std::env::var("BROADCASTER_REDIS_HANDOFF_TEST_URL")?;
+        let chain_id = Chain::Base.id();
+        // The on-chain feed is up. Bebop is down and no other provider has published yet.
+        let broadcaster = BaseBookBroadcaster::start(&redis_url, "bebop").await?;
+        let books = broadcaster.books.clone();
+        let services = broadcaster.services();
+        let (client, server) = broadcaster.serve().await?;
+
+        let cold = client.bootstrap(chain_id).await?;
+        assert_eq!(cold.backends()[&Native].states.len(), 1);
+        for partition in [Rfq, PropAmm] {
+            assert!(cold.backends()[&partition].states.is_empty());
+            assert_eq!(cold.backends()[&partition].highest_block_number, 0);
+        }
+
+        // A heartbeat falls due before any provider has a book. It must not cost the
+        // on-chain feed its publisher.
+        for service in &services {
+            service.broadcast_heartbeat().await?;
+        }
+        services[0]
+            .apply_update(&market_update(Chain::Base, "uniswap_v2", "native-1", 11, 2))
+            .await?;
+
+        // Native Relay publishes while Bebop is still down, then Bebop joins.
+        books.apply_update(&book_update("rfq:native", 12)).await?;
+        let bebop = book_update("rfq:bebop", 13);
+        books.apply_update(&bebop).await?;
+        BroadcasterServiceState::run_snapshot_export_preflight(&services).await?;
+        let while_serving = client.bootstrap(chain_id).await?;
+        assert_eq!(rfq_book_ids(&while_serving), ["rfq:bebop", "rfq:native"]);
+
+        // Bebop goes away again in the same generation.
+        let withdrawal = Update::new(14, HashMap::new(), HashMap::new())
+            .set_removed_pairs(bebop.new_pairs.clone());
+        books.apply_update(&withdrawal).await?;
+
+        let ReplayPoll::Batch(batch) = client.read_next(cold.checkpoint()).await? else {
+            bail!("expected the book updates in Redis")
+        };
+        let (replayed, heads) = replay_rfq_books(rfq_book_ids(&cold), &batch);
+        assert_eq!(heads, [12, 13, 14]);
+        assert_eq!(replayed, ["rfq:native"]);
+
+        // A reader that joins now holds what the replaying reader ended with.
+        BroadcasterServiceState::run_snapshot_export_preflight(&services).await?;
+        let late = client.bootstrap(chain_id).await?;
+        assert_eq!(rfq_book_ids(&late), replayed);
+        assert_eq!(late.backends()[&Rfq].highest_block_number, 14);
+        assert_eq!(
+            Some(late.checkpoint().entry_id()),
+            batch.checkpoint_after().map(ReplayCheckpoint::entry_id)
+        );
+        server.abort();
+        Ok(())
+    }
+
+    /// One provider's book as its feed publishes it after the first observation.
+    fn book_update(protocol: &str, head: u64) -> Update {
+        let mut update = market_update(Chain::Base, protocol, protocol, head, 7);
+        update.sync_states.clear();
+        update
+    }
+
+    fn rfq_book_ids(snapshot: &broadcaster_replay_client::SnapshotBootstrap) -> Vec<String> {
+        let mut ids: Vec<_> = snapshot.backends()[&BroadcasterBackend::Rfq]
+            .states
+            .iter()
+            .map(|entry| entry.component_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Applies the RFQ partition updates in `batch` to `books`, the way a reader
+    /// that stayed connected would. Returns the books and each update's head.
+    fn replay_rfq_books(
+        mut books: Vec<String>,
+        batch: &broadcaster_replay_client::ReplayBatch,
+    ) -> (Vec<String>, Vec<u64>) {
+        use simulator_core::broadcaster::BroadcasterPayload;
+
+        let partitions = batch
+            .items
+            .iter()
+            .filter_map(|item| match &item.envelope.payload {
+                BroadcasterPayload::Update(update) => Some(&update.partitions),
+                _ => None,
+            })
+            .flatten()
+            .filter(|partition| partition.backend == BroadcasterBackend::Rfq);
+        let mut heads = Vec::new();
+        for partition in partitions {
+            heads.push(partition.block_number);
+            let removed: Vec<_> = partition
+                .removed_pairs
+                .iter()
+                .map(|pair| &pair.component_id)
+                .collect();
+            books.retain(|id| !removed.contains(&id));
+            books.extend(
+                partition
+                    .new_pairs
+                    .iter()
+                    .map(|pair| pair.component_id.clone()),
+            );
+        }
+        books.sort();
+        (books, heads)
     }
 
     #[tokio::test(start_paused = true)]

@@ -890,6 +890,11 @@ impl BroadcasterSnapshotCache {
         }
 
         let backend_heads = self.backend_heads_locked(&guard);
+        // A book service is ready before any provider publishes. Until one does it
+        // has no head to report, and Redis rejects a heartbeat with no backend.
+        if backend_heads.is_empty() {
+            return Ok(None);
+        }
 
         Ok(Some(BroadcasterPayload::Heartbeat(
             BroadcasterHeartbeat::new(self.chain_id, guard.snapshot_id.clone(), backend_heads)?,
