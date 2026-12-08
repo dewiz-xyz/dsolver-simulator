@@ -2832,7 +2832,7 @@ mod tests {
     };
     use crate::broadcaster::redis_publisher::{
         BroadcasterDeploymentPhase, BroadcasterRedisPublisher, BroadcasterRedisPublisherConfig,
-        RedisStreamWriter,
+        BroadcasterRedisPublisherMode, RedisStreamWriter,
     };
     use crate::broadcaster::state::{
         BroadcasterReadiness, BroadcasterSnapshotCache, BroadcasterSnapshotExport,
@@ -5518,6 +5518,40 @@ mod tests {
             "cache must not accept an update that Redis failed to publish"
         );
         assert_eq!(status.snapshot.total_states, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn heartbeat_before_any_book_keeps_the_shared_publisher_healthy() -> Result<()> {
+        let publisher = Arc::new(BroadcasterRedisPublisher::new(
+            publisher_config(),
+            Arc::new(ServiceFakeRedisWriter::default()),
+        ));
+        publisher
+            .promote(
+                base_heads([BroadcasterBackend::Native]),
+                "active_writer_promoted",
+            )
+            .await?;
+        let books = BroadcasterServiceState::with_lifecycle_gate(
+            8_388_608,
+            BroadcasterSnapshotCache::new(
+                1,
+                vec![BroadcasterBackend::Rfq, BroadcasterBackend::PropAmm],
+            ),
+            BroadcasterUpstreamState::default(),
+            Arc::clone(&publisher),
+            Arc::new(Mutex::new(())),
+        );
+        books.mark_upstream_connected().await;
+
+        // Every book provider is still down, so the book service has no head to report.
+        books.broadcast_heartbeat().await?;
+
+        assert_eq!(
+            publisher.mode().await,
+            BroadcasterRedisPublisherMode::Active
+        );
         Ok(())
     }
 

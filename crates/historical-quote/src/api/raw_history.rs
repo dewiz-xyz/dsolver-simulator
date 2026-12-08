@@ -9,8 +9,9 @@ use super::{
     validate_timeout, Backend, StreamPosition,
 };
 
-/// Request for the raw snapshot the broadcaster served at a stream position,
-/// for backends kept as raw Tycho messages.
+/// Request for the snapshot the broadcaster served at a stream position. A
+/// backend kept raw comes as raw Tycho messages, and a book backend as its
+/// decoded books.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(
     rename_all = "camelCase",
@@ -51,7 +52,7 @@ impl TryFrom<UncheckedRawSnapshotRequest> for RawSnapshotRequest {
         validate_api_revision(value.api_revision)?;
         validate_timeout(value.timeout_ms)?;
         validate_chain_id(value.chain_id)?;
-        validate_raw_backends(&value.backends)?;
+        validate_backends(&value.backends)?;
         Ok(Self {
             request_id: value.request_id,
             api_revision: value.api_revision,
@@ -109,7 +110,7 @@ impl TryFrom<UncheckedStoredMessagesRequest> for StoredMessagesRequest {
         validate_api_revision(value.api_revision)?;
         validate_timeout(value.timeout_ms)?;
         validate_chain_id(value.chain_id)?;
-        validate_raw_backends(&value.backends)?;
+        validate_backends(&value.backends)?;
         if value.after >= value.through {
             return Err("after must precede through".to_owned());
         }
@@ -274,12 +275,4 @@ pub fn normalize_stored_messages_request(
         after: request.after,
         through: request.through,
     }
-}
-
-fn validate_raw_backends(backends: &[Backend]) -> Result<(), String> {
-    validate_backends(backends)?;
-    if backends.iter().any(|backend| backend.is_book()) {
-        return Err("backends must be kept as raw messages, native or vm".to_owned());
-    }
-    Ok(())
 }

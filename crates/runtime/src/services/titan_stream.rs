@@ -99,7 +99,7 @@ mod tests {
                 "goliath",
                 "stelaxis",
                 "elzorro",
-                "0x6e27bb694393840e253262361b79187d4899e9cf"
+                "wilbrr"
             ])
         );
         let registry = default_served_pamms();

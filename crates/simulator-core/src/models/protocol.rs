@@ -153,9 +153,7 @@ impl ProtocolKind {
             ProtocolKind::TitanGoliath => "pricelevelstream:goliath",
             ProtocolKind::TitanStelaxis => "pricelevelstream:stelaxis",
             ProtocolKind::TitanElZorro => "pricelevelstream:elzorro",
-            ProtocolKind::TitanWilbrr => {
-                "pricelevelstream:0x6e27bb694393840e253262361b79187d4899e9cf"
-            }
+            ProtocolKind::TitanWilbrr => "pricelevelstream:wilbrr",
             ProtocolKind::Euclid => "rfq:euclid",
             ProtocolKind::Baibai => "baibai",
         }
@@ -164,7 +162,7 @@ impl ProtocolKind {
     /// Accepts an exact Tycho protocol system name without normalizing aliases.
     /// Use this at selection boundaries so a different wire identity is not selected.
     pub fn from_canonical_protocol_system(name: &str) -> Option<Self> {
-        Self::from_protocol_system(name)
+        Self::from_protocol_system(name).filter(|kind| kind.as_str() == name)
     }
 
     pub fn from_component(component: &ProtocolComponent) -> Option<Self> {
@@ -216,7 +214,7 @@ impl ProtocolKind {
         }
     }
 
-    fn from_protocol_system(name: &str) -> Option<Self> {
+    pub(crate) fn from_protocol_system(name: &str) -> Option<Self> {
         match name {
             "uniswap_v2" => Some(ProtocolKind::UniswapV2),
             "sushiswap_v2" => Some(ProtocolKind::SushiswapV2),
@@ -260,7 +258,9 @@ impl ProtocolKind {
             "pricelevelstream:goliath" => Some(ProtocolKind::TitanGoliath),
             "pricelevelstream:stelaxis" => Some(ProtocolKind::TitanStelaxis),
             "pricelevelstream:elzorro" => Some(ProtocolKind::TitanElZorro),
-            "pricelevelstream:0x6e27bb694393840e253262361b79187d4899e9cf" => {
+            // Tycho 0.539 recorded Wilbrr under its former address.
+            "pricelevelstream:wilbrr"
+            | "pricelevelstream:0x6e27bb694393840e253262361b79187d4899e9cf" => {
                 Some(ProtocolKind::TitanWilbrr)
             }
             "rfq:euclid" => Some(ProtocolKind::Euclid),
@@ -338,10 +338,7 @@ mod tests {
         ("pricelevelstream:goliath", ProtocolKind::TitanGoliath),
         ("pricelevelstream:stelaxis", ProtocolKind::TitanStelaxis),
         ("pricelevelstream:elzorro", ProtocolKind::TitanElZorro),
-        (
-            "pricelevelstream:0x6e27bb694393840e253262361b79187d4899e9cf",
-            ProtocolKind::TitanWilbrr,
-        ),
+        ("pricelevelstream:wilbrr", ProtocolKind::TitanWilbrr),
         ("rfq:euclid", ProtocolKind::Euclid),
         ("baibai", ProtocolKind::Baibai),
     ];
@@ -456,6 +453,16 @@ mod tests {
         {
             assert_eq!(ProtocolKind::from_canonical_protocol_system(name), None);
         }
+    }
+
+    #[test]
+    fn retired_wilbrr_books_are_readable_but_cannot_be_selected_by_the_old_address() {
+        let old = "pricelevelstream:0x6e27bb694393840e253262361b79187d4899e9cf";
+        assert_eq!(ProtocolKind::from_canonical_protocol_system(old), None);
+        assert_eq!(
+            ProtocolKind::from_protocol_hint(old),
+            Some(ProtocolKind::TitanWilbrr)
+        );
     }
 
     #[test]

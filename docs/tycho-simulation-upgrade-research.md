@@ -50,7 +50,7 @@ The adapter publishes complete serialized states and diffs consecutive complete 
 
 ## Ethereum sources
 
-The authenticated Ethereum beta endpoint advertised 23 on-chain systems during discovery. With Balancer V2 and V3 disabled, the broadcaster subscribes to 21 of them: 18 native systems and three VM systems (Curve, Maverick V2, and LiquidityParty). The nine enabled additions are `uniswap_v4`, `uniswap_v4_hooks`, `ring_swap_v2`, `sky`, `lido_v4`, `etherfi`, `aero_basic`, `aero_cl`, and `vm:liquidityparty`. Replay decoder registration includes the hybrid Balancer V3 state and LiquidityParty's killed-pool filter. Balancer V2 is also removed from the standalone simulator's selected VM set. New sources use the manifest's broadcaster-only lists.
+The authenticated Ethereum beta endpoint advertised 23 on-chain systems during discovery. The broadcaster subscribes to 17 of them, all native. Balancer V2 and V3, `uniswap_v4_hooks`, Curve, Maverick V2 and LiquidityParty are disabled. The last four would be most of the startup snapshot. The enabled additions are `uniswap_v4`, `ring_swap_v2`, `sky`, `lido_v4`, `etherfi`, `aero_basic`, and `aero_cl`. Replay decoder registration includes the hybrid Balancer V3 state and LiquidityParty's killed-pool filter. The standalone simulator selects no VM protocol on Ethereum. New sources use the manifest's broadcaster-only lists.
 
 Direct book providers are **Bebop, Native, Metric, and Hashflow**. Hashflow uses the existing provider token CSV and keeps each maker's book identity. Its credentials are checked at broadcaster startup.
 

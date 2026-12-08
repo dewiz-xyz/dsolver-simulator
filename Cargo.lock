@@ -6670,10 +6670,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.14.0",
  "itoa",
  "memchr",
@@ -7977,9 +7978,9 @@ dependencies = [
 
 [[package]]
 name = "tycho-client"
-version = "0.539.0"
+version = "0.554.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fca48d0e541f93c4ead4be36931a05c4aa0047849157e0cc3b160a2b905d65b"
+checksum = "da00ad675eb4af0ec31bb09311e00264bf4e94ec1d4c263864ee4a9008447631"
 dependencies = [
  "async-trait",
  "backoff",
@@ -8008,9 +8009,9 @@ dependencies = [
 
 [[package]]
 name = "tycho-common"
-version = "0.539.0"
+version = "0.554.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89a9a3592bfbda73b5527ec7f616ecbb3df6dd86018ef1af170b299b2ba3050"
+checksum = "79fe65a0e6d926a57987b1b30c6e1d999f401881531b5fee49d01c007567a0ed"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -8037,9 +8038,9 @@ dependencies = [
 
 [[package]]
 name = "tycho-ethereum"
-version = "0.539.0"
+version = "0.554.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d120285adc0fc44369d1a4c21095304b0b89ae525a0c38043792f23420e61c5"
+checksum = "087cc5e0dc495026549ba2da15aac5714d9a20ed2d68da1589605bd7c64bef60"
 dependencies = [
  "alloy",
  "async-trait",
@@ -8059,9 +8060,9 @@ dependencies = [
 
 [[package]]
 name = "tycho-simulation"
-version = "0.539.0"
+version = "0.554.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5460362a5e9895bb5c1e8d9c9e36df1210109605380b16849763cd19c82773ec"
+checksum = "65edfce254188d8b55bdd60b5bc07e090bfaea0ac5c6462db0ed99894a90f6ee"
 dependencies = [
  "alloy",
  "alloy-chains",

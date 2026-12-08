@@ -1,6 +1,7 @@
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use simulator_core::broadcaster::BroadcasterBackend;
 
 pub const DELTA_PAYLOAD_FORMAT_VERSION: i16 = 2;
 
@@ -30,6 +31,17 @@ impl Backend {
             Self::Vm => "vm",
             Self::Rfq => "rfq",
             Self::PropAmm => "prop_amm",
+        }
+    }
+}
+
+impl From<Backend> for BroadcasterBackend {
+    fn from(backend: Backend) -> Self {
+        match backend {
+            Backend::Native => Self::Native,
+            Backend::Vm => Self::Vm,
+            Backend::Rfq => Self::Rfq,
+            Backend::PropAmm => Self::PropAmm,
         }
     }
 }

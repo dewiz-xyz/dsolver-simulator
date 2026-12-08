@@ -147,10 +147,6 @@ where
             .map_err(|error| match error {
                 RawSnapshotError::NotYetStored { .. }
                 | RawSnapshotError::BoundaryNotYetStored(_) => HistoricalError::NotYetStored,
-                RawSnapshotError::NotRaw(backend) => HistoricalError::InvalidSelector(format!(
-                    "backend {} is not kept as raw messages",
-                    backend.as_str()
-                )),
                 unavailable @ (RawSnapshotError::NoCheckpoint(_)
                 | RawSnapshotError::Gaps { .. }
                 | RawSnapshotError::Boundaries { .. }) => {

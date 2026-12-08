@@ -1200,15 +1200,12 @@ mod tests {
             60
         );
         assert_eq!(chain.chain_profile.recovery_max_buffered_native_blocks, 8);
-        assert_eq!(chain.chain_profile.broadcaster_native_protocols().len(), 18);
-        assert_eq!(
-            chain.chain_profile.broadcaster_vm_protocols(),
-            vec![
-                ProtocolKind::Curve,
-                ProtocolKind::MaverickV2,
-                ProtocolKind::LiquidityParty
-            ]
-        );
+        assert_eq!(chain.chain_profile.broadcaster_native_protocols().len(), 17);
+        assert!(!chain
+            .chain_profile
+            .broadcaster_native_protocols()
+            .contains(&ProtocolKind::UniswapV4Hooks));
+        assert!(chain.chain_profile.broadcaster_vm_protocols().is_empty());
         assert_eq!(chain.chain_profile.broadcaster_rfq_protocols().len(), 14);
         assert_eq!(chain.chain_profile.broadcaster_only_rfq_protocols.len(), 10);
         assert!(!chain
@@ -1219,10 +1216,6 @@ mod tests {
             .chain_profile
             .native_protocols
             .contains(&ProtocolKind::Rocketpool));
-        assert_eq!(
-            chain.chain_profile.vm_protocols,
-            vec![ProtocolKind::Curve, ProtocolKind::MaverickV2]
-        );
         assert!(chain
             .chain_profile
             .rfq_protocols
@@ -1444,18 +1437,12 @@ route_policy = "default"
     #[test]
     fn ethereum_hook_pools_require_broadcaster_only_native_subscription() -> anyhow::Result<()> {
         let manifest = fs::read_to_string(manifest_path())?;
-        let moved = manifest
-            .replacen(
-                r#""uniswap_v4", "uniswap_v4_hooks","#,
-                r#""uniswap_v4","#,
-                1,
-            )
-            .replacen(
-                "native_protocols = [",
-                "native_protocols = [\"uniswap_v4_hooks\",",
-                1,
-            );
-        let error = manifest::parse_manifest_registries(&moved)
+        let unguarded = manifest.replacen(
+            "native_protocols = [",
+            "native_protocols = [\"uniswap_v4_hooks\",",
+            1,
+        );
+        let error = manifest::parse_manifest_registries(&unguarded)
             .err()
             .ok_or_else(|| anyhow::anyhow!("unguarded hooks were accepted"))?;
         assert!(
@@ -1473,13 +1460,13 @@ route_policy = "default"
             fs::read_to_string(manifest_path()).unwrap_or_else(|error| unreachable!("{error}"));
         for (from, to, expected) in [
             (
-                "broadcaster_only_vm_protocols = [\"vm:liquidityparty\"]",
-                "broadcaster_only_vm_protocols = [\"vm:curve\"]",
-                "in both vm_protocols",
+                "broadcaster_only_native_protocols = [",
+                "broadcaster_only_native_protocols = [\"uniswap_v2\",",
+                "in both native_protocols",
             ),
             (
-                "broadcaster_only_vm_protocols = [\"vm:liquidityparty\"]",
-                "broadcaster_only_vm_protocols = [\"rfq:bebop\"]",
+                "broadcaster_only_native_protocols = [",
+                "broadcaster_only_native_protocols = [\"rfq:bebop\",",
                 "manifest declares rfq",
             ),
             (

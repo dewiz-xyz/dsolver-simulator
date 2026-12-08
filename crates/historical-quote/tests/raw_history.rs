@@ -6,8 +6,8 @@ use historical_quote::api::{Backend, RawSnapshotRequest, StoredMessagesRequest};
 use historical_quote::{HistoricalError, RawHistoryReader};
 use simulator_core::broadcaster::{BroadcasterBackend, BroadcasterSnapshotPartition};
 use state_history::{
-    Backend as HistoryBackend, PositionRange, PositionRangeQuery, RawSnapshot, RawSnapshotQuery,
-    ReadLimits,
+    Backend as HistoryBackend, PositionRange, PositionRangeQuery, RangeGap, RawSnapshot,
+    RawSnapshotQuery, ReadLimits,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -65,8 +65,17 @@ fn range(last_stored: Option<u64>, gaps: Vec<(u64, u64)>) -> PositionRange {
     }
 }
 
+fn books_only_gap() -> RangeGap {
+    let mut gap = recorded_gap(4, 4, 0, 0);
+    gap.from_block = None;
+    gap.to_block_inclusive = None;
+    gap.from_observed_at_ms = Some(1_000);
+    gap.to_observed_at_ms = Some(1_000);
+    gap
+}
+
 /// A stored range gives every stored message in stream order, each envelope
-/// exactly as stored, a gap that lost only RFQ updates included, and reads
+/// exactly as stored, a gap that lost only book updates included, and reads
 /// the range it names within the reader's limits.
 #[tokio::test]
 async fn a_stored_range_gives_its_messages_as_stored() -> TestResult {
@@ -74,12 +83,7 @@ async fn a_stored_range_gives_its_messages_as_stored() -> TestResult {
     let stored = vec![native_delta(2, 101)?, native_delta(3, 102)?];
     let mut stored_range = range(Some(5), Vec::new());
     stored_range.deltas = stored.clone();
-    let mut rfq_only = recorded_gap(4, 4, 0, 0);
-    rfq_only.from_block = None;
-    rfq_only.to_block_inclusive = None;
-    rfq_only.from_observed_at_ms = Some(1_000);
-    rfq_only.to_observed_at_ms = Some(1_000);
-    stored_range.gaps = vec![rfq_only];
+    stored_range.gaps = vec![books_only_gap()];
     source.position_range = Some(stored_range);
     let source = Arc::new(source);
     let request = messages_request(1, 5);
@@ -157,6 +161,30 @@ async fn a_gap_or_boundary_loses_the_range_and_an_unstored_end_lags() -> TestRes
             "{error}"
         );
     }
+    Ok(())
+}
+
+/// A gap that lost only book updates loses a range read with books.
+#[tokio::test]
+async fn a_gap_that_lost_only_book_updates_loses_a_range_read_with_books() -> TestResult {
+    let mut gapped = range(Some(5), Vec::new());
+    gapped.gaps = vec![books_only_gap()];
+    let mut source = FixtureSource::native()?;
+    source.position_range = Some(gapped);
+    let source = Arc::new(source);
+    let mut request = messages_request(1, 5);
+    request.backends = vec![Backend::Native, Backend::Rfq];
+
+    let error = reader(&source)
+        .stored_messages(&request, &CancellationToken::new())
+        .await
+        .err()
+        .ok_or("a book read must lose the range")?;
+
+    assert!(
+        matches!(error, HistoricalError::HistoryUnavailable(_)),
+        "{error}"
+    );
     Ok(())
 }
 

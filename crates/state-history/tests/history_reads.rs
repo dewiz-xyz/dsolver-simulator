@@ -7,7 +7,8 @@ use simulator_core::broadcaster::{
     apply_raw_protocol_messages, BroadcasterBackend, BroadcasterEnvelope, BroadcasterPayload,
     BroadcasterProtocolMessage, BroadcasterProtocolSyncStatus, BroadcasterRemovedPair,
     BroadcasterSnapshotChunk, BroadcasterSnapshotEnd, BroadcasterSnapshotPartition,
-    BroadcasterSnapshotStart, BroadcasterUpdateMessage, BroadcasterUpdatePartition,
+    BroadcasterSnapshotStart, BroadcasterStateDelta, BroadcasterStateEntry,
+    BroadcasterUpdateMessage, BroadcasterUpdatePartition,
 };
 use sqlx::PgPool;
 use state_history::{
@@ -1749,30 +1750,6 @@ async fn a_raw_snapshot_never_starts_from_an_earlier_generation(
 }
 
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires the state-history integration PostgreSQL"]
-async fn a_raw_snapshot_refuses_a_backend_kept_as_decoded_state(
-    pool: PgPool,
-) -> anyhow::Result<()> {
-    let reader = StateHistoryReader::new(pool, object_store().await);
-
-    let error = reader
-        .read_raw_snapshot(
-            &RawSnapshotQuery::new(
-                CHAIN_ID,
-                position(27, 10),
-                vec![Backend::Native, Backend::Rfq],
-            ),
-            ReadLimits::unbounded(),
-        )
-        .await
-        .err()
-        .context("RFQ is not kept as raw messages")?;
-
-    assert!(matches!(error, RawSnapshotError::NotRaw(Backend::Rfq)));
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires the state-history integration PostgreSQL and MinIO"]
 async fn a_raw_snapshot_joins_split_protocols_and_updates_only_the_changed_one(
     pool: PgPool,
@@ -1952,6 +1929,115 @@ async fn a_raw_snapshot_passes_a_gap_that_lost_only_rfq(pool: PgPool) -> anyhow:
     };
     assert_eq!(partition.block_number, 112);
     assert_eq!(liquidities(&partition.messages[0]), [("a".to_string(), 2)]);
+    Ok(())
+}
+
+/// Books rebuild in stream order between native updates, and a gap that lost
+/// only book updates loses a snapshot with books while one without passes.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires the state-history integration PostgreSQL and MinIO"]
+async fn a_raw_snapshot_rebuilds_books_between_native_updates(pool: PgPool) -> anyhow::Result<()> {
+    let all = [Backend::Native, Backend::Rfq, Backend::PropAmm];
+    seed_checkpoint_with_backends(&pool, 38, 1, 100, CheckpointKind::Boundary, false, &all).await?;
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../simulator-core/tests/fixtures/wire/rfq_update.json"
+    ))?;
+    let book: BroadcasterStateEntry =
+        serde_json::from_value(fixture["partitions"][0]["newPairs"][0].clone())?;
+    let mut repriced = serde_json::to_value(&book)?;
+    repriced["state"]["state"]["book"]["bids"][0]["price"] = serde_json::json!(2_500.0);
+    let repriced: BroadcasterStateEntry = serde_json::from_value(repriced)?;
+    let native = raw_message(110, vec![component("a", 1)], None, &[]);
+    seed_checkpoint_archive(
+        &pool,
+        position(38, 10),
+        110,
+        vec![
+            BroadcasterBackend::Native,
+            BroadcasterBackend::Rfq,
+            BroadcasterBackend::PropAmm,
+        ],
+        vec![vec![
+            BroadcasterSnapshotPartition::with_messages(
+                BroadcasterBackend::Native,
+                110,
+                vec![native.clone()],
+                sync_statuses(&[native]),
+            ),
+            BroadcasterSnapshotPartition::new(
+                BroadcasterBackend::Rfq,
+                110,
+                vec![book.clone()],
+                BTreeMap::new(),
+            ),
+            BroadcasterSnapshotPartition::new(
+                BroadcasterBackend::PropAmm,
+                110,
+                Vec::new(),
+                BTreeMap::new(),
+            ),
+        ]],
+    )
+    .await?;
+    let liquidity = |block, liquidity| {
+        raw_message(
+            block,
+            Vec::new(),
+            Some(liquidity_change("a", liquidity)),
+            &[],
+        )
+    };
+    seed_raw_update(&pool, position(38, 11), liquidity(111, 2)).await?;
+    seed_raw_update_partition(
+        &pool,
+        position(38, 12),
+        BroadcasterUpdatePartition::new(
+            BroadcasterBackend::Rfq,
+            111,
+            Vec::new(),
+            vec![BroadcasterStateDelta::new(
+                book.component_id.clone(),
+                BroadcasterBackend::Rfq,
+                repriced.state.clone(),
+            )],
+            Vec::new(),
+            BTreeMap::new(),
+        ),
+    )
+    .await?;
+    seed_raw_update(&pool, position(38, 13), liquidity(112, 3)).await?;
+    let reader = StateHistoryReader::new(pool.clone(), object_store().await);
+    let query = |at, backends: &[Backend]| RawSnapshotQuery::new(CHAIN_ID, at, backends.to_vec());
+
+    let snapshot = reader
+        .read_raw_snapshot(&query(position(38, 13), &all), ReadLimits::unbounded())
+        .await?;
+
+    let [native, rfq, prop_amm] = snapshot.partitions.as_slice() else {
+        anyhow::bail!("expected a native, an RFQ and a prop AMM partition");
+    };
+    assert_eq!(liquidities(&native.messages[0]), [("a".to_string(), 3)]);
+    assert_eq!(rfq.block_number, 111);
+    assert_eq!(
+        serde_json::to_value(&rfq.states)?,
+        serde_json::to_value([repriced])?
+    );
+    assert!(prop_amm.states.is_empty());
+
+    seed_gap(&pool, 38, 14, 14, None, Some((112_000, 112_000))).await?;
+    seed_raw_update(&pool, position(38, 15), liquidity(113, 4)).await?;
+    reader
+        .read_raw_snapshot(
+            &query(position(38, 15), &[Backend::Native]),
+            ReadLimits::unbounded(),
+        )
+        .await?;
+    assert!(matches!(
+        reader
+            .read_raw_snapshot(&query(position(38, 15), &all), ReadLimits::unbounded())
+            .await,
+        Err(RawSnapshotError::Gaps { .. })
+    ));
     Ok(())
 }
 
@@ -2405,28 +2491,50 @@ async fn seed_raw_checkpoint_for(
     backend: BroadcasterBackend,
     chunks: Vec<Vec<BroadcasterProtocolMessage>>,
 ) -> anyhow::Result<CheckpointManifest> {
-    let history_backend = history_backend(backend);
+    let chunks = chunks
+        .into_iter()
+        .map(|messages| {
+            let statuses = sync_statuses(&messages);
+            vec![BroadcasterSnapshotPartition::with_messages(
+                backend,
+                block_number,
+                messages,
+                statuses,
+            )]
+        })
+        .collect();
+    seed_checkpoint_archive(pool, at, block_number, vec![backend], chunks).await
+}
+
+async fn seed_checkpoint_archive(
+    pool: &PgPool,
+    at: StreamPosition,
+    block_number: u64,
+    backends: Vec<BroadcasterBackend>,
+    chunks: Vec<Vec<BroadcasterSnapshotPartition>>,
+) -> anyhow::Result<CheckpointManifest> {
+    let history_backends = backends
+        .iter()
+        .copied()
+        .map(history_backend)
+        .collect::<Vec<_>>();
+    let observed_at_ms = |backend| {
+        history_backends
+            .contains(&backend)
+            .then_some(block_number * 1_000)
+    };
     let snapshot_id = format!("snapshot-{}-{}", at.generation, at.message_seq);
     let mut payloads = vec![BroadcasterPayload::SnapshotStart(
         BroadcasterSnapshotStart::new(
             snapshot_id.clone(),
             CHAIN_ID,
-            vec![backend],
+            backends,
             u32::try_from(chunks.len())?,
         )?,
     )];
-    for (index, messages) in chunks.into_iter().enumerate() {
+    for (index, partitions) in chunks.into_iter().enumerate() {
         payloads.push(BroadcasterPayload::SnapshotChunk(
-            BroadcasterSnapshotChunk::new(
-                snapshot_id.clone(),
-                u32::try_from(index)?,
-                vec![BroadcasterSnapshotPartition::with_messages(
-                    backend,
-                    block_number,
-                    messages.clone(),
-                    sync_statuses(&messages),
-                )],
-            )?,
+            BroadcasterSnapshotChunk::new(snapshot_id.clone(), u32::try_from(index)?, partitions)?,
         ));
     }
     payloads.push(BroadcasterPayload::SnapshotEnd(
@@ -2440,9 +2548,9 @@ async fn seed_raw_checkpoint_for(
             state_version: None,
             kind: CheckpointKind::Interval,
             block_number,
-            rfq_observed_at_ms: None,
-            prop_amm_observed_at_ms: None,
-            backends: vec![history_backend],
+            rfq_observed_at_ms: observed_at_ms(Backend::Rfq),
+            prop_amm_observed_at_ms: observed_at_ms(Backend::PropAmm),
+            backends: history_backends.clone(),
         },
         payloads_json: payloads
             .iter()
@@ -2467,7 +2575,7 @@ async fn seed_raw_checkpoint_for(
                 false,
             )
         },
-        &[history_backend],
+        &history_backends,
     )
     .await
 }

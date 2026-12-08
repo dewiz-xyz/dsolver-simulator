@@ -114,14 +114,6 @@ pub struct RFQConfig {
     pub liquorice_key: String,
 }
 
-#[derive(Clone)]
-pub struct RFQTokenStores {
-    pub tokens: Arc<TokenStore>,
-    pub bebop: Arc<TokenStore>,
-    pub hashflow: Arc<TokenStore>,
-    pub liquorice: Arc<TokenStore>,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct BroadcasterProtocols {
     pub native: Vec<ProtocolKind>,

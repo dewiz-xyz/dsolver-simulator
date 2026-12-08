@@ -704,10 +704,10 @@ async fn ended_job(
     serde_json::from_slice(&body).expect("a job envelope")
 }
 
-/// A raw history request for RFQ, or a message range that does not move
-/// forward, is refused at admission.
+/// A raw history request for books is admitted, and a message range that does
+/// not move forward is refused at admission.
 #[tokio::test]
-async fn raw_history_requests_out_of_their_domain_are_refused() {
+async fn raw_history_admits_books_and_refuses_a_range_that_does_not_move_forward() {
     let (app, registry) = test_app(Arc::new(ImmediateExecutor)).await;
     let position =
         |message_seq: u64| serde_json::json!({"generation": 9, "messageSeq": message_seq});
@@ -728,13 +728,24 @@ async fn raw_history_requests_out_of_their_domain_are_refused() {
         body
     };
 
-    for (path, backends, through) in [
-        ("/jobs/raw-snapshot", serde_json::json!(["rfq"]), 0),
-        ("/jobs/stored-messages", serde_json::json!(["native"]), 41),
+    for (path, backends, through, status) in [
+        (
+            "/jobs/raw-snapshot",
+            serde_json::json!(["rfq"]),
+            0,
+            StatusCode::ACCEPTED,
+        ),
+        (
+            "/jobs/stored-messages",
+            serde_json::json!(["native"]),
+            41,
+            StatusCode::BAD_REQUEST,
+        ),
         (
             "/jobs/stored-messages",
             serde_json::json!(["native", "rfq"]),
             44,
+            StatusCode::ACCEPTED,
         ),
     ] {
         let body = body(path, backends, through);
@@ -743,7 +754,7 @@ async fn raw_history_requests_out_of_their_domain_are_refused() {
             request("POST", path, Some(&body), Some(EDSON_TOKEN), false),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path} {body}");
+        assert_eq!(response.status(), status, "{path} {body}");
     }
     registry.begin_shutdown().await;
 }

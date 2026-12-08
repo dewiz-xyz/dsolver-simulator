@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 
 use anyhow::{anyhow, ensure, Context};
 use simulator_core::broadcaster::{
-    apply_raw_protocol_messages, parse_selected_snapshot_payloads, parse_selected_update,
-    BroadcasterBackend, BroadcasterProtocolSyncStatus, BroadcasterSnapshotPartition,
-    RawSnapshotReassembly,
+    apply_book_update, apply_raw_protocol_messages, parse_selected_snapshot_payloads,
+    parse_selected_update, BroadcasterBackend, BroadcasterProtocolMessage,
+    BroadcasterProtocolSyncStatus, BroadcasterSnapshotPartition, BroadcasterStateEntry,
+    BroadcasterUpdatePartition, RawSnapshotReassembly,
 };
 use thiserror::Error;
 
@@ -20,7 +21,8 @@ use super::{
 };
 use crate::{Backend, CheckpointArchive, CheckpointManifest, CheckpointStatus, StreamPosition};
 
-/// The snapshot of one chain at `position`, for backends kept as raw messages.
+/// The snapshot of one chain at `position`. A backend kept raw comes as raw
+/// messages, and a book backend as its decoded books.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawSnapshotQuery {
     pub chain_id: u64,
@@ -50,8 +52,6 @@ pub struct RawSnapshot {
 
 #[derive(Debug, Error)]
 pub enum RawSnapshotError {
-    #[error("backend {} is not kept as raw messages", .0.as_str())]
-    NotRaw(Backend),
     #[error(
         "no complete checkpoint with the requested backends at or before {0:?} in its segment"
     )]
@@ -96,8 +96,9 @@ impl<P: ReadConnectionProvider> StateHistoryReader<P> {
         let backends = query
             .backends
             .iter()
-            .map(|backend| raw_backend(*backend).ok_or(RawSnapshotError::NotRaw(*backend)))
-            .collect::<Result<Vec<_>, _>>()?;
+            .copied()
+            .map(BroadcasterBackend::from)
+            .collect::<Vec<_>>();
         let checkpoint = self.checkpoint_before(query).await?;
         let archive = self
             .fetch_checkpoint_with_limit(&checkpoint, limits)
@@ -191,7 +192,7 @@ impl<P: ReadConnectionProvider> StateHistoryReader<P> {
         let gaps = range
             .gaps
             .into_iter()
-            .filter(|gap| !gap.rfq_only())
+            .filter(|gap| gap.affects(&query.backends))
             .collect::<Vec<_>>();
         if !gaps.is_empty() {
             return Err(RawSnapshotError::Gaps {
@@ -242,14 +243,6 @@ pub(super) fn rebuild_base(
     }
 }
 
-fn raw_backend(backend: Backend) -> Option<BroadcasterBackend> {
-    match backend {
-        Backend::Native => Some(BroadcasterBackend::Native),
-        Backend::Vm => Some(BroadcasterBackend::Vm),
-        Backend::Rfq | Backend::PropAmm => None,
-    }
-}
-
 /// What `limits` leaves for the updates once the checkpoint took its declared bytes.
 fn remaining(limits: ReadLimits, checkpoint: &CheckpointManifest) -> ReadLimits {
     ReadLimits {
@@ -262,11 +255,96 @@ fn remaining(limits: ReadLimits, checkpoint: &CheckpointManifest) -> ReadLimits 
     }
 }
 
+/// One backend's chunks of a checkpoint, merged as they are read.
 #[derive(Default)]
-struct RawPartition {
+struct CheckpointPartition {
     block_number: Option<u64>,
     sync_statuses: BTreeMap<String, BroadcasterProtocolSyncStatus>,
     reassembly: RawSnapshotReassembly,
+    books: BTreeMap<String, BroadcasterStateEntry>,
+}
+
+impl CheckpointPartition {
+    fn push(&mut self, partition: BroadcasterSnapshotPartition) -> anyhow::Result<()> {
+        if partition.backend.is_book() {
+            self.books.extend(
+                partition
+                    .states
+                    .into_iter()
+                    .map(|book| (book.component_id.clone(), book)),
+            );
+        } else {
+            ensure!(
+                partition.states.is_empty(),
+                "checkpoint {} partition carries decoded states",
+                partition.backend
+            );
+            for message in partition.messages {
+                self.reassembly.push(message)?;
+            }
+        }
+        self.block_number = Some(partition.block_number);
+        self.sync_statuses.extend(partition.sync_statuses);
+        Ok(())
+    }
+
+    fn finish(mut self, backend: BroadcasterBackend) -> anyhow::Result<RebuiltPartition> {
+        let block_number = self
+            .block_number
+            .with_context(|| format!("checkpoint snapshot has no {backend} partition"))?;
+        Ok(RebuiltPartition {
+            block_number,
+            sync_statuses: self.sync_statuses,
+            messages: self.reassembly.take_messages(),
+            books: self.books,
+        })
+    }
+}
+
+/// One backend moved forward from the checkpoint. A backend kept raw holds raw
+/// messages, and a book backend its books by component id.
+struct RebuiltPartition {
+    block_number: u64,
+    sync_statuses: BTreeMap<String, BroadcasterProtocolSyncStatus>,
+    messages: Vec<BroadcasterProtocolMessage>,
+    books: BTreeMap<String, BroadcasterStateEntry>,
+}
+
+impl RebuiltPartition {
+    fn apply(
+        &mut self,
+        position: StreamPosition,
+        incoming: BroadcasterUpdatePartition,
+    ) -> anyhow::Result<()> {
+        let backend = incoming.backend;
+        let does_not_apply =
+            || format!("stored delta {position:?} does not apply to the {backend} partition");
+        if backend.is_book() {
+            apply_book_update(&mut self.books, &incoming).with_context(does_not_apply)?;
+        } else {
+            ensure!(
+                incoming.new_pairs.is_empty()
+                    && incoming.updated_states.is_empty()
+                    && incoming.removed_pairs.is_empty(),
+                "stored delta {position:?} carries decoded state for the {backend} partition"
+            );
+            apply_raw_protocol_messages(&mut self.messages, &incoming.messages)
+                .with_context(does_not_apply)?;
+        }
+        self.block_number = incoming.block_number;
+        self.sync_statuses = incoming.sync_statuses;
+        Ok(())
+    }
+
+    fn into_snapshot(self, backend: BroadcasterBackend) -> BroadcasterSnapshotPartition {
+        BroadcasterSnapshotPartition {
+            backend,
+            block_number: self.block_number,
+            messages: self.messages,
+            states: self.books.into_values().collect(),
+            sync_statuses: self.sync_statuses,
+        }
+    }
 }
 
 fn rebuild_partitions(
@@ -274,6 +352,28 @@ fn rebuild_partitions(
     deltas: &[StoredDelta],
     backends: &[BroadcasterBackend],
 ) -> anyhow::Result<Vec<BroadcasterSnapshotPartition>> {
+    let mut partitions = checkpoint_partitions(archive, backends)?;
+    for delta in deltas {
+        let update = parse_selected_update(&delta.raw_payload, |b| backends.contains(&b))
+            .with_context(|| format!("invalid stored delta {:?}", delta.position))?
+            .with_context(|| format!("stored delta {:?} is not an update", delta.position))?;
+        for incoming in update.partitions {
+            if let Some(partition) = partitions.get_mut(&incoming.backend) {
+                partition.apply(delta.position, incoming)?;
+            }
+        }
+    }
+    Ok(partitions
+        .into_iter()
+        .map(|(backend, partition)| partition.into_snapshot(backend))
+        .collect())
+}
+
+/// The checkpoint's partitions of `backends`, each merged over its chunks.
+fn checkpoint_partitions(
+    archive: &CheckpointArchive,
+    backends: &[BroadcasterBackend],
+) -> anyhow::Result<BTreeMap<BroadcasterBackend, RebuiltPartition>> {
     let (start, chunks) =
         parse_selected_snapshot_payloads(&archive.payloads_json, |b| backends.contains(&b))?;
     for backend in backends {
@@ -284,75 +384,25 @@ fn rebuild_partitions(
     }
     let mut partitions = backends
         .iter()
-        .map(|backend| (*backend, RawPartition::default()))
+        .map(|backend| (*backend, CheckpointPartition::default()))
         .collect::<BTreeMap<_, _>>();
     for chunk in chunks.into_values() {
         for partition in chunk.partitions {
-            let Some(raw) = partitions.get_mut(&partition.backend) else {
-                continue;
-            };
-            ensure!(
-                partition.states.is_empty(),
-                "checkpoint {} partition carries decoded states",
-                partition.backend
-            );
-            raw.block_number = Some(partition.block_number);
-            raw.sync_statuses.extend(partition.sync_statuses);
-            for message in partition.messages {
-                raw.reassembly.push(message)?;
+            if let Some(checkpoint) = partitions.get_mut(&partition.backend) {
+                checkpoint.push(partition)?;
             }
         }
     }
-    let mut partitions = partitions
+    partitions
         .into_iter()
-        .map(|(backend, mut raw)| {
-            let block_number = raw
-                .block_number
-                .with_context(|| format!("checkpoint snapshot has no {backend} partition"))?;
-            Ok(BroadcasterSnapshotPartition::with_messages(
-                backend,
-                block_number,
-                raw.reassembly.take_messages(),
-                raw.sync_statuses,
-            ))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    for delta in deltas {
-        let update = parse_selected_update(&delta.raw_payload, |b| backends.contains(&b))
-            .with_context(|| format!("invalid stored delta {:?}", delta.position))?
-            .with_context(|| format!("stored delta {:?} is not an update", delta.position))?;
-        for incoming in update.partitions {
-            let Some(partition) = partitions
-                .iter_mut()
-                .find(|partition| partition.backend == incoming.backend)
-            else {
-                continue;
-            };
-            ensure!(
-                incoming.new_pairs.is_empty()
-                    && incoming.updated_states.is_empty()
-                    && incoming.removed_pairs.is_empty(),
-                "stored delta {:?} carries decoded state for the {} partition",
-                delta.position,
-                incoming.backend
-            );
-            partition.block_number = incoming.block_number;
-            partition.sync_statuses = incoming.sync_statuses;
-            apply_raw_protocol_messages(&mut partition.messages, &incoming.messages).with_context(
-                || {
-                    format!(
-                        "stored delta {:?} does not apply to the {} partition",
-                        delta.position, incoming.backend
-                    )
-                },
-            )?;
-        }
-    }
-    Ok(partitions)
+        .map(|(backend, checkpoint)| checkpoint.finish(backend).map(|rebuilt| (backend, rebuilt)))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{json, Value};
+
     use super::*;
 
     #[test]
@@ -396,6 +446,209 @@ mod tests {
         let partitions = rebuild_partitions(&archive, &[], &[BroadcasterBackend::Native])?;
         assert_eq!(partitions.len(), 1);
         assert_eq!(partitions[0].messages[0].protocol, "uniswap_v2");
+        Ok(())
+    }
+
+    const BOOKS: [BroadcasterBackend; 2] = [BroadcasterBackend::Rfq, BroadcasterBackend::PropAmm];
+
+    /// A book of `provider` as the broadcaster sends it, with its bid at `price`.
+    fn book(provider: &str, id: &str, price: u64) -> anyhow::Result<Value> {
+        let update: Value = serde_json::from_str(include_str!(
+            "../../../simulator-core/tests/fixtures/wire/rfq_update.json"
+        ))?;
+        let mut book = update["partitions"][0]["newPairs"][0].clone();
+        let base = book["state"]["state"]["base_token"].clone();
+        let quote = book["state"]["state"]["quote_token"].clone();
+        let (base_address, quote_address) = (base["address"].clone(), quote["address"].clone());
+        let levels = json!([{"price": price, "quantity": 10}]);
+        match provider {
+            "rfq:native" => {
+                let side = json!({"levels": levels, "minimum_in": 0, "minimum_out": 0});
+                book["state"] = json!({"protocol": "NativeState", "state": {
+                    "base_token": base, "quote_token": quote,
+                    "book": {"base_address": base_address, "quote_address": quote_address,
+                             "bids": side.clone(), "asks": side},
+                }});
+            }
+            "rfq:metric" => {
+                book["state"] = json!({"protocol": "MetricState", "state": {
+                    "base_token": base, "quote_token": quote,
+                    "metadata": {"poolAddress": "0x5555555555555555555555555555555555555555",
+                                 "token0": base_address, "token1": quote_address,
+                                 "tvlFiat": 30000, "pauseLevel": 0},
+                    "bid_ask": {"bidAdj": (u128::from(price) << 64).to_string(),
+                                "askAdj": (u128::from(price + 1) << 64).to_string(),
+                                "totalToken0Available": "10000000000000000000",
+                                "totalToken1Available": "30000000000", "serverTs": 100,
+                                "priceProviderStatus": "healthy"},
+                }});
+            }
+            _ => book["state"]["state"]["book"]["bids"] = levels,
+        }
+        book["componentId"] = json!(id);
+        book["component"]["protocol_system"] = json!(provider);
+        Ok(book)
+    }
+
+    fn changed(backend: &str, book: &Value) -> Value {
+        json!({"componentId": book["componentId"], "backend": backend, "state": book["state"]})
+    }
+
+    fn removed(book: &Value) -> Value {
+        json!({"componentId": book["componentId"], "component": book["component"]})
+    }
+
+    fn book_archive(chunks: Vec<Value>) -> CheckpointArchive {
+        let snapshot = |kind: &str| json!({"stream_id": "books", "message_seq": 1, "kind": kind, "snapshotId": "books"});
+        let mut start = snapshot("snapshot_start");
+        start["chainId"] = json!(8453);
+        start["backends"] = json!(["rfq", "prop_amm"]);
+        start["totalChunks"] = json!(chunks.len());
+        let mut payloads_json = vec![start.to_string()];
+        for (index, partitions) in chunks.into_iter().enumerate() {
+            let mut chunk = snapshot("snapshot_chunk");
+            chunk["chunkIndex"] = json!(index);
+            chunk["partitions"] = partitions;
+            payloads_json.push(chunk.to_string());
+        }
+        payloads_json.push(snapshot("snapshot_end").to_string());
+        CheckpointArchive {
+            metadata: crate::ArchiveMetadata {
+                schema_version: crate::ARCHIVE_SCHEMA_VERSION,
+                chain_id: 8453,
+                position: StreamPosition {
+                    generation: 1,
+                    message_seq: 1,
+                },
+                state_version: None,
+                kind: crate::CheckpointKind::Interval,
+                block_number: 100,
+                rfq_observed_at_ms: Some(100_000),
+                prop_amm_observed_at_ms: Some(100_000),
+                backends: vec![Backend::Rfq, Backend::PropAmm],
+            },
+            payloads_json,
+        }
+    }
+
+    fn book_delta(message_seq: u64, partition: Value) -> anyhow::Result<StoredDelta> {
+        let envelope = json!({
+            "stream_id": "books", "message_seq": message_seq, "kind": "update",
+            "partitions": [partition],
+        });
+        Ok(StoredDelta {
+            position: StreamPosition {
+                generation: 1,
+                message_seq,
+            },
+            observed_at_ms: 0,
+            payload_format_version: crate::DELTA_PAYLOAD_FORMAT_VERSION,
+            raw_payload: serde_json::value::RawValue::from_string(envelope.to_string())?,
+            applicable_backends: Vec::new(),
+        })
+    }
+
+    /// `partitions` decoded and encoded again, as a rebuilt snapshot carries them.
+    fn decoded(partitions: Value) -> anyhow::Result<Value> {
+        let partitions: Vec<BroadcasterSnapshotPartition> = serde_json::from_value(partitions)?;
+        Ok(serde_json::to_value(partitions)?)
+    }
+
+    #[test]
+    fn a_book_checkpoint_merges_its_chunks_with_the_statuses_of_the_first() -> anyhow::Result<()> {
+        let ready = json!({"rfq:bebop": {"kind": "ready"}});
+        let bebop = book("rfq:bebop", "bebop-a", 1)?;
+        let native = book("rfq:native", "native-a", 2)?;
+        let archive = book_archive(vec![
+            json!([
+                {"backend": "rfq", "blockNumber": 100, "syncStatuses": ready, "states": [bebop]},
+                {"backend": "prop_amm", "blockNumber": 100},
+            ]),
+            json!([{"backend": "rfq", "blockNumber": 100, "states": [native]}]),
+        ]);
+
+        let rebuilt = rebuild_partitions(&archive, &[], &BOOKS)?;
+
+        assert_eq!(
+            serde_json::to_value(rebuilt)?,
+            decoded(json!([
+                {"backend": "rfq", "blockNumber": 100, "syncStatuses": ready,
+                 "states": [bebop, native]},
+                {"backend": "prop_amm", "blockNumber": 100},
+            ]))?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stored_updates_move_the_checkpoint_books_one_book_at_a_time() -> anyhow::Result<()> {
+        let bebop_a = book("rfq:bebop", "bebop-a", 1)?;
+        let bebop_b = book("rfq:bebop", "bebop-b", 2)?;
+        let archive = book_archive(vec![json!([
+            {"backend": "rfq", "blockNumber": 100,
+             "syncStatuses": {"rfq:bebop": {"kind": "ready"}},
+             "states": [bebop_a, bebop_b, book("rfq:native", "native-a", 3)?]},
+            {"backend": "prop_amm", "blockNumber": 100},
+        ])]);
+        let bebop_a_repriced = book("rfq:bebop", "bebop-a", 4)?;
+        let metric = book("rfq:metric", "metric-a", 5)?;
+        let bebop_b_again = book("rfq:bebop", "bebop-b", 6)?;
+        let native = book("rfq:native", "native-a", 7)?;
+        let metric_ready = json!({"rfq:metric": {"kind": "ready"}});
+        let deltas = [
+            book_delta(
+                2,
+                json!({"backend": "rfq", "blockNumber": 101,
+                       "updatedStates": [changed("rfq", &bebop_a_repriced)],
+                       "removedPairs": [removed(&bebop_b)]}),
+            )?,
+            book_delta(
+                3,
+                json!({"backend": "prop_amm", "blockNumber": 101,
+                       "syncStatuses": metric_ready, "newPairs": [metric]}),
+            )?,
+            book_delta(
+                4,
+                json!({"backend": "rfq", "blockNumber": 102, "newPairs": [bebop_b_again]}),
+            )?,
+            book_delta(
+                5,
+                json!({"backend": "rfq", "blockNumber": 103,
+                       "updatedStates": [changed("rfq", &native)]}),
+            )?,
+        ];
+
+        let rebuilt = rebuild_partitions(&archive, &deltas, &BOOKS)?;
+
+        assert_eq!(
+            serde_json::to_value(rebuilt)?,
+            decoded(json!([
+                {"backend": "rfq", "blockNumber": 103,
+                 "states": [bebop_a_repriced, bebop_b_again, native]},
+                {"backend": "prop_amm", "blockNumber": 101, "syncStatuses": metric_ready,
+                 "states": [metric]},
+            ]))?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_rebuilt_book_keeps_its_price_to_the_bit() -> anyhow::Result<()> {
+        let price = 1.815_127_235_576_368_3e-7;
+        let mut native = book("rfq:native", "native-a", 1)?;
+        native["state"]["state"]["book"]["bids"]["levels"][0]["price"] = json!(price);
+        let archive = book_archive(vec![json!([
+            {"backend": "rfq", "blockNumber": 100, "states": [native]},
+            {"backend": "prop_amm", "blockNumber": 100},
+        ])]);
+
+        let rebuilt = serde_json::to_value(rebuild_partitions(&archive, &[], &BOOKS)?)?;
+
+        assert_eq!(
+            rebuilt[0]["states"][0]["state"]["state"]["book"]["bids"]["levels"][0]["price"]
+                .as_f64(),
+            Some(price)
+        );
         Ok(())
     }
 }
