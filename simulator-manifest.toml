@@ -67,7 +67,7 @@ id = "rfq:euclid"
 backend = "rfq"
 
 [[protocols]]
-id = "baibai"
+id = "pamm:baibai"
 backend = "rfq"
 
 [[protocols]]

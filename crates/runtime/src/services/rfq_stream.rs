@@ -21,7 +21,10 @@ use tycho_simulation::{
         quote_tokens::usd_stablecoins_for_chain, BookFeedConfig, BookFeedEvent, BookFeedStream,
         BookSnapshot,
     },
-    pamm::protocols::{baibai::BaibaiFeedBuilder, metric::feed::MetricFeedBuilder},
+    pamm::protocols::{
+        baibai::{self, BaibaiFeedBuilder},
+        metric::feed::MetricFeedBuilder,
+    },
     protocol::models::{ProtocolComponent, Update},
     rfq::protocols::{
         bebop::feed::BebopFeedBuilder, euclid::feed::EuclidFeedBuilder,
@@ -46,7 +49,7 @@ const DIRECT_BOOK_PROVIDERS: [&str; 7] = [
     "rfq:native",
     "rfq:metric",
     "rfq:euclid",
-    "baibai",
+    baibai::PROTOCOL_SYSTEM,
 ];
 
 /// How long a provider waits before it starts its feed again.
@@ -164,7 +167,7 @@ fn spawn_provider_feed(
                 .quote_timeout(RFQ_QUOTE_TIMEOUT)
                 .build()?,
         ),
-        "baibai" => BookFeedStream::spawn(
+        baibai::PROTOCOL_SYSTEM => BookFeedStream::spawn(
             protocol,
             BaibaiFeedBuilder::new(
                 book_config,

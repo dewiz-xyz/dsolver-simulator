@@ -1,6 +1,6 @@
 use std::fmt;
 
-use tycho_simulation::protocol::models::ProtocolComponent;
+use tycho_simulation::{pamm::protocols::baibai, protocol::models::ProtocolComponent};
 
 pub const NATIVE: &str = "native";
 pub const VM: &str = "vm";
@@ -155,7 +155,7 @@ impl ProtocolKind {
             ProtocolKind::TitanElZorro => "pricelevelstream:elzorro",
             ProtocolKind::TitanWilbrr => "pricelevelstream:wilbrr",
             ProtocolKind::Euclid => "rfq:euclid",
-            ProtocolKind::Baibai => "baibai",
+            ProtocolKind::Baibai => baibai::PROTOCOL_SYSTEM,
         }
     }
 
@@ -264,7 +264,7 @@ impl ProtocolKind {
                 Some(ProtocolKind::TitanWilbrr)
             }
             "rfq:euclid" => Some(ProtocolKind::Euclid),
-            "baibai" => Some(ProtocolKind::Baibai),
+            baibai::PROTOCOL_SYSTEM | "baibai" => Some(ProtocolKind::Baibai),
             _ => None,
         }
     }
@@ -340,7 +340,7 @@ mod tests {
         ("pricelevelstream:elzorro", ProtocolKind::TitanElZorro),
         ("pricelevelstream:wilbrr", ProtocolKind::TitanWilbrr),
         ("rfq:euclid", ProtocolKind::Euclid),
-        ("baibai", ProtocolKind::Baibai),
+        ("pamm:baibai", ProtocolKind::Baibai),
     ];
 
     const CANONICAL_PROTOCOL_TYPE_CASES: [(&str, ProtocolKind); 22] = [
@@ -456,13 +456,17 @@ mod tests {
     }
 
     #[test]
-    fn retired_wilbrr_books_are_readable_but_cannot_be_selected_by_the_old_address() {
-        let old = "pricelevelstream:0x6e27bb694393840e253262361b79187d4899e9cf";
-        assert_eq!(ProtocolKind::from_canonical_protocol_system(old), None);
-        assert_eq!(
-            ProtocolKind::from_protocol_hint(old),
-            Some(ProtocolKind::TitanWilbrr)
-        );
+    fn retired_book_ids_are_readable_but_cannot_select_live_feeds() {
+        for (old, kind) in [
+            (
+                "pricelevelstream:0x6e27bb694393840e253262361b79187d4899e9cf",
+                ProtocolKind::TitanWilbrr,
+            ),
+            ("baibai", ProtocolKind::Baibai),
+        ] {
+            assert_eq!(ProtocolKind::from_canonical_protocol_system(old), None);
+            assert_eq!(ProtocolKind::from_protocol_hint(old), Some(kind));
+        }
     }
 
     #[test]

@@ -3014,6 +3014,8 @@ mod tests {
             ("rfq:native", BroadcasterBackend::Rfq),
             ("rfq:bebop", BroadcasterBackend::Rfq),
             ("rfq:metric", BroadcasterBackend::PropAmm),
+            ("pamm:baibai", BroadcasterBackend::PropAmm),
+            ("baibai", BroadcasterBackend::PropAmm),
             ("pricelevelstream:bebop", BroadcasterBackend::PropAmm),
             (
                 "pricelevelstream:0x6e27bb694393840e253262361b79187d4899e9cf",
