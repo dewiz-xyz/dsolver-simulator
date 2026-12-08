@@ -276,5 +276,6 @@ native_protocols = [
 broadcaster_only_native_protocols = ["aerodrome_v1", "sushiswap_v2", "aero_basic", "aero_cl", "pancakeswap_infinity_cl", "lunarbase", "ekubo_v3"]
 vm_protocols = []
 rfq_protocols = ["rfq:bebop", "rfq:native", "rfq:metric"]
-broadcaster_only_rfq_protocols = ["baibai"]
+# BaiBai stays opt-in until Tycho supports the current Base entrypoint and curve book.
+broadcaster_only_rfq_protocols = []
 route_policy = "base"

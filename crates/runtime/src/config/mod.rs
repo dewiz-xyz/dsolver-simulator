@@ -1297,9 +1297,9 @@ mod tests {
             .chain_profile
             .rfq_protocols
             .contains(&ProtocolKind::Liquorice));
-        assert!(chain
+        assert!(!chain
             .chain_profile
-            .broadcaster_only_rfq_protocols
+            .broadcaster_rfq_protocols()
             .contains(&ProtocolKind::Baibai));
         assert!(chain.liquorice_url.is_none());
         assert!(chain.chain_profile.erc4626_pair_policies.is_empty());
