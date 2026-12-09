@@ -143,6 +143,30 @@ mod tests {
         );
     }
 
+    // Public Base broadcaster snapshot read at block 68,120,450. The signed
+    // cumulative inventory lies below i64::MIN and must survive cached JSON.
+    #[test]
+    fn baibai_inventory_is_exact_in_snapshots_and_deltas() {
+        let wire = include_bytes!("fixtures/baibai-v22-base.json");
+        let original: serde_json::Value = serde_json::from_slice(wire).unwrap();
+        let entry: BroadcasterStateEntry = serde_json::from_value(original.clone()).unwrap();
+        let delta = BroadcasterStateDelta::new(
+            entry.component_id,
+            BroadcasterBackend::PropAmm,
+            entry.state,
+        );
+        let replay: BroadcasterStateDelta =
+            serde_json::from_slice(&serde_json::to_vec(&delta).unwrap()).unwrap();
+        let actual = serde_json::to_value(replay).unwrap();
+        assert_eq!(actual["state"], original["state"]);
+        assert_eq!(
+            actual["state"]["state"]["vaults"][0]["cum_atoms"]
+                .as_number()
+                .and_then(serde_json::Number::as_i128),
+            Some(-33_614_982_130_605_863_675)
+        );
+    }
+
     #[test]
     fn delayed_replay_rejects_expired_quotes() {
         let (delta, base, quote) = fixture();
