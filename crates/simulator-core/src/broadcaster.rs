@@ -230,8 +230,13 @@ impl BroadcasterBackend {
             ProtocolKind::Hashflow
             | ProtocolKind::Bebop
             | ProtocolKind::Liquorice
+            | ProtocolKind::Euclid
             | ProtocolKind::NativeRfq => Self::Rfq,
             ProtocolKind::Metric
+            | ProtocolKind::Baibai
+            | ProtocolKind::Elfomofi
+            | ProtocolKind::TitanJolt
+            | ProtocolKind::TitanWilbrr
             | ProtocolKind::TitanFermiSwap
             | ProtocolKind::TitanKipseli
             | ProtocolKind::TitanBebop
@@ -244,9 +249,9 @@ impl BroadcasterBackend {
         }
     }
 
-    /// Canonical partition emitted by current writers for an exact protocol system.
+    /// Partition for a protocol system on the wire, including stored books.
     pub fn for_protocol(protocol: &str) -> Option<Self> {
-        ProtocolKind::from_canonical_protocol_system(protocol).map(Self::from_protocol_kind)
+        ProtocolKind::from_protocol_system(protocol).map(Self::from_protocol_kind)
     }
 
     /// Older streams stored proprietary AMM books in their RFQ partition.
@@ -3011,7 +3016,15 @@ mod tests {
             ("rfq:native", BroadcasterBackend::Rfq),
             ("rfq:bebop", BroadcasterBackend::Rfq),
             ("rfq:metric", BroadcasterBackend::PropAmm),
+            ("pamm:baibai", BroadcasterBackend::PropAmm),
+            ("pamm:elfomofi", BroadcasterBackend::PropAmm),
+            ("pricelevelstream:jolt", BroadcasterBackend::PropAmm),
+            ("baibai", BroadcasterBackend::PropAmm),
             ("pricelevelstream:bebop", BroadcasterBackend::PropAmm),
+            (
+                "pricelevelstream:0x6e27bb694393840e253262361b79187d4899e9cf",
+                BroadcasterBackend::PropAmm,
+            ),
         ] {
             assert_eq!(BroadcasterBackend::for_protocol(protocol), Some(backend));
             assert!(BroadcasterBackend::Rfq.accepts_protocol(protocol));

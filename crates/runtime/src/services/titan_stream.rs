@@ -1,6 +1,6 @@
 //! Titan's named Ethereum venues publish decoded books on the proprietary AMM partition.
 
-use std::{collections::HashMap, str::FromStr};
+use std::collections::HashMap;
 
 use anyhow::{anyhow, bail, Result};
 use futures::{stream::BoxStream, StreamExt};
@@ -18,10 +18,6 @@ use tycho_simulation::{
 };
 
 use crate::broadcaster::redis_publisher::current_time_ms;
-
-// Titan's live Fermi router replaced the address in Tycho 0.525.0's built-in registry.
-// https://docs.titanbuilder.xyz/propamms
-const FERMI_ROUTER: &str = "0xf6d5b2fefec7b420d9990b95790adfd3d4c4f977";
 
 pub(super) fn build_titan_stream(
     chain: Chain,
@@ -48,7 +44,7 @@ pub(super) fn build_titan_stream(
 
 fn venue_configs(chain: Chain, protocols: &[ProtocolKind]) -> Result<Vec<PriceLevelStreamConfig>> {
     let mut selected = Vec::new();
-    let mut registry = default_served_pamms();
+    let registry = default_served_pamms();
     for protocol in protocols {
         let Some(venue) = protocol.titan_venue() else {
             continue;
@@ -57,12 +53,9 @@ fn venue_configs(chain: Chain, protocols: &[ProtocolKind]) -> Result<Vec<PriceLe
             bail!("Titan price-level feeds support Ethereum only");
         }
         let config = registry
-            .iter_mut()
+            .iter()
             .find(|config| config.protocol == venue)
             .ok_or_else(|| anyhow!("Tycho has no Titan registration for {venue}"))?;
-        if venue == "fermiswap" {
-            config.address = Bytes::from_str(FERMI_ROUTER)?;
-        }
         selected.push(config.clone());
     }
     Ok(selected)
@@ -77,6 +70,7 @@ mod tests {
         BroadcasterBackend, BroadcasterPayload, BroadcasterUpdateMessage,
     };
     use std::collections::HashSet;
+    use std::str::FromStr;
     use std::time::Duration;
 
     fn protocols() -> Vec<ProtocolKind> {
@@ -88,7 +82,7 @@ mod tests {
     }
 
     #[test]
-    fn named_venues_exclude_direct_metric_and_use_current_fermi_router() {
+    fn named_venues_use_tychos_registry_and_exclude_direct_metric() {
         let configs = venue_configs(Chain::Ethereum, &protocols()).unwrap();
         let names: HashSet<_> = configs
             .iter()
@@ -104,28 +98,42 @@ mod tests {
                 "tempest",
                 "goliath",
                 "stelaxis",
-                "elzorro"
+                "elzorro",
+                "wilbrr",
+                "jolt"
             ])
         );
-        assert_eq!(
-            configs
+        let registry = default_served_pamms();
+        for config in configs {
+            let registered = registry
                 .iter()
-                .find(|config| config.protocol == "fermiswap")
-                .unwrap()
-                .address,
-            Bytes::from_str(FERMI_ROUTER).unwrap()
-        );
+                .find(|entry| entry.protocol == config.protocol)
+                .unwrap();
+            assert_eq!(config.address, registered.address);
+            assert_eq!(config.gas_cost, registered.gas_cost);
+        }
         assert!(venue_configs(Chain::Base, &protocols()).is_err());
     }
 
     #[tokio::test]
     #[ignore = "reads Titan's public Ethereum WebSocket; requires network access and active books"]
     async fn live_ethereum_titan_broadcast() -> Result<()> {
+        live_titan_broadcast(&protocols()).await
+    }
+
+    #[tokio::test]
+    #[ignore = "reads Jolt's live Ethereum books from Titan"]
+    async fn live_jolt_broadcast() -> Result<()> {
+        live_titan_broadcast(&[ProtocolKind::TitanJolt]).await
+    }
+
+    async fn live_titan_broadcast(protocols: &[ProtocolKind]) -> Result<()> {
         let tokens: HashMap<_, _> = [
             ("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "WETH", 18),
             ("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "USDC", 6),
             ("0xdac17f958d2ee523a2206206994597c13d831ec7", "USDT", 6),
             ("0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", "WBTC", 8),
+            ("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf", "cbBTC", 8),
         ]
         .into_iter()
         .map(|(address, symbol, decimals)| {
@@ -141,8 +149,7 @@ mod tests {
             (token.address.clone(), token)
         })
         .collect();
-        let protocols = protocols();
-        let mut stream = build_titan_stream(Chain::Ethereum, &protocols, tokens)?;
+        let mut stream = build_titan_stream(Chain::Ethereum, protocols, tokens)?;
         let cache = BroadcasterSnapshotCache::new(1, vec![BroadcasterBackend::PropAmm]);
         let mut seen = HashSet::new();
         let mut components = HashMap::new();

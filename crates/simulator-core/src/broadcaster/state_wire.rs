@@ -5,6 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tycho_simulation::{
+    pamm::protocols::baibai::BaibaiState,
     price_level_stream::state::{PriceLevelStreamState, QUOTE_TTL},
     tycho_common::simulation::protocol_sim::ProtocolSim,
 };
@@ -19,6 +20,19 @@ pub(super) fn serialize<S>(state: &Box<dyn ProtocolSim>, serializer: S) -> Resul
 where
     S: Serializer,
 {
+    // The envelope buffers tagged JSON as generic values. Its number model cannot
+    // represent the signed 128-bit inventory. Keep the SDK's typed JSON intact
+    // across caches and envelopes, then invoke its validating deserializer.
+    if let Some(baibai) = state.as_any().downcast_ref::<BaibaiState>() {
+        use serde::ser::SerializeStruct as _;
+        let mut wire = serializer.serialize_struct("BaibaiWire", 2)?;
+        wire.serialize_field("protocol", "BaibaiState")?;
+        wire.serialize_field(
+            "state_json",
+            &serde_json::to_string(baibai).map_err(serde::ser::Error::custom)?,
+        )?;
+        return wire.end();
+    }
     let Some(titan) = state.as_any().downcast_ref::<PriceLevelStreamState>() else {
         return state.serialize(serializer);
     };
@@ -49,6 +63,16 @@ where
     D: Deserializer<'de>,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
+    if value.get("protocol").and_then(serde_json::Value::as_str) == Some("BaibaiState") {
+        if let Some(raw) = value.get("state_json") {
+            let raw = raw
+                .as_str()
+                .ok_or_else(|| serde::de::Error::custom("expected BaiBai state JSON text"))?;
+            let baibai: BaibaiState =
+                serde_json::from_str(raw).map_err(serde::de::Error::custom)?;
+            return Ok(Box::new(baibai));
+        }
+    }
     let deadline = value.get(DEADLINE).and_then(serde_json::Value::as_u64);
     let mut state: Box<dyn ProtocolSim> =
         serde_json::from_value(value).map_err(serde::de::Error::custom)?;
@@ -140,6 +164,45 @@ mod tests {
         assert!(
             after["state"][DEADLINE].as_u64().unwrap()
                 <= before["state"][DEADLINE].as_u64().unwrap()
+        );
+    }
+
+    // Public Base broadcaster snapshot read at block 68,120,450. The signed
+    // cumulative inventory lies below i64::MIN and must survive cached JSON.
+    #[test]
+    fn baibai_inventory_is_exact_in_snapshots_and_deltas() {
+        #[derive(Deserialize)]
+        struct Recorded {
+            #[serde(rename = "componentId")]
+            id: String,
+            component: tycho_simulation::protocol::models::ProtocolComponent,
+            state: RecordedState,
+        }
+        #[derive(Deserialize)]
+        struct RecordedState {
+            state: BaibaiState,
+        }
+        let sample: Recorded =
+            serde_json::from_slice(include_bytes!("fixtures/baibai-v22-base.json")).unwrap();
+        let original = sample.state.state;
+        let snapshot =
+            BroadcasterStateEntry::new(sample.id, sample.component, Box::new(original.clone()));
+        let buffered = serde_json::to_value(&snapshot).unwrap();
+        assert!(buffered["state"]["state_json"]
+            .as_str()
+            .unwrap()
+            .contains("-33614982130605863675"));
+        let entry: BroadcasterStateEntry = serde_json::from_value(buffered).unwrap();
+        let delta = BroadcasterStateDelta::new(
+            entry.component_id,
+            BroadcasterBackend::PropAmm,
+            entry.state,
+        );
+        let replay: BroadcasterStateDelta =
+            serde_json::from_slice(&serde_json::to_vec(&delta).unwrap()).unwrap();
+        assert_eq!(
+            replay.state.as_any().downcast_ref::<BaibaiState>(),
+            Some(&original)
         );
     }
 

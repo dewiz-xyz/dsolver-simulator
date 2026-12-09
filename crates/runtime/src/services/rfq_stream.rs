@@ -21,11 +21,16 @@ use tycho_simulation::{
         quote_tokens::usd_stablecoins_for_chain, BookFeedConfig, BookFeedEvent, BookFeedStream,
         BookSnapshot,
     },
-    pamm::protocols::metric::feed::MetricFeedBuilder,
+    pamm::protocols::{
+        baibai::{self, BaibaiFeedBuilder},
+        elfomofi::{self, feed::ElfomofiFeedBuilder},
+        metric::feed::MetricFeedBuilder,
+    },
     protocol::models::{ProtocolComponent, Update},
     rfq::protocols::{
-        bebop::feed::BebopFeedBuilder, hashflow::feed::HashflowFeedBuilder,
-        liquorice::feed::LiquoriceFeedBuilder, native::feed::NativeFeedBuilder,
+        bebop::feed::BebopFeedBuilder, euclid::feed::EuclidFeedBuilder,
+        hashflow::feed::HashflowFeedBuilder, liquorice::feed::LiquoriceFeedBuilder,
+        native::feed::NativeFeedBuilder,
     },
     tycho_common::{models::Chain, Bytes},
 };
@@ -38,12 +43,15 @@ use crate::broadcaster::redis_publisher::current_time_ms;
 
 type StreamError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-const DIRECT_BOOK_PROVIDERS: [&str; 5] = [
+const DIRECT_BOOK_PROVIDERS: [&str; 8] = [
     "rfq:bebop",
     "rfq:hashflow",
     "rfq:liquorice",
     "rfq:native",
     "rfq:metric",
+    "rfq:euclid",
+    baibai::PROTOCOL_SYSTEM,
+    elfomofi::PROTOCOL_SYSTEM,
 ];
 
 /// How long a provider waits before it starts its feed again.
@@ -154,6 +162,34 @@ fn spawn_provider_feed(
             NativeFeedBuilder::new(book_config, quote_tokens, config.native_key.clone())
                 .quote_timeout(RFQ_QUOTE_TIMEOUT)
                 .build()?,
+        ),
+        "rfq:euclid" => BookFeedStream::spawn(
+            protocol,
+            EuclidFeedBuilder::new(book_config, quote_tokens)
+                .quote_timeout(RFQ_QUOTE_TIMEOUT)
+                .build()?,
+        ),
+        baibai::PROTOCOL_SYSTEM => BookFeedStream::spawn(
+            protocol,
+            BaibaiFeedBuilder::new(
+                book_config,
+                config
+                    .rpc_url
+                    .clone()
+                    .ok_or_else(|| anyhow!("BaiBai requires the broadcaster Base RPC_URL"))?,
+            )
+            .build()?,
+        ),
+        elfomofi::PROTOCOL_SYSTEM => BookFeedStream::spawn(
+            protocol,
+            ElfomofiFeedBuilder::new(
+                book_config,
+                config
+                    .rpc_url
+                    .clone()
+                    .ok_or_else(|| anyhow!("ElFomoFi requires the broadcaster RPC_URL"))?,
+            )
+            .build()?,
         ),
         "rfq:metric" => BookFeedStream::spawn(
             protocol,
@@ -402,7 +438,10 @@ mod tests {
                         "bidAdj": "55340232221128654848000", "askAdj": "55524699661865750400000",
                         "totalToken0Available": "10000000000000000000",
                         "totalToken1Available": "30000000000", "serverTs": 100,
-                        "priceProviderStatus": "healthy"
+                        "priceProviderStatus": "healthy",
+                        "depth": {"bids": [{"binIdx": 0, "price": "55340232221128654848000",
+                            "cumulativeInputVolume": "1000000000000000000",
+                            "cumulativeVolume": "3000000000"}]}
                     }
                 }))
                 .unwrap(),
@@ -825,6 +864,18 @@ mod tests {
         live_book_broadcast(Chain::Ethereum, &[ProtocolKind::Hashflow]).await
     }
 
+    #[tokio::test]
+    #[ignore = "reads live public Euclid books on Ethereum"]
+    async fn live_ethereum_euclid_broadcast() -> Result<()> {
+        live_book_broadcast(Chain::Ethereum, &[ProtocolKind::Euclid]).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Base RPC_URL and live BaiBai and ElFomoFi books"]
+    async fn live_base_baibai_and_elfomofi_broadcast() -> Result<()> {
+        live_book_broadcast(Chain::Base, &[ProtocolKind::Baibai, ProtocolKind::Elfomofi]).await
+    }
+
     async fn live_book_broadcast(chain: Chain, protocols: &[ProtocolKind]) -> Result<()> {
         let addresses = match chain {
             Chain::Base => [
@@ -879,10 +930,11 @@ mod tests {
             chain,
             protocols,
             RFQConfig {
+                rpc_url: std::env::var("RPC_URL").ok(),
                 native_key: std::env::var("NATIVE_API_KEY").unwrap_or_default(),
                 metric_key: std::env::var("METRIC_API_KEY").unwrap_or_default(),
-                min_tvl_usd: 100.0,
-
+                // Exercise transport even when the provider currently has little depth.
+                min_tvl_usd: 0.0,
                 bebop_key: String::new(),
                 hashflow_user: std::env::var("HASHFLOW_USER").unwrap_or_default(),
                 hashflow_key: std::env::var("HASHFLOW_KEY").unwrap_or_default(),
