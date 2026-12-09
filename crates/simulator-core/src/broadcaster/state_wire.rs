@@ -5,6 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tycho_simulation::{
+    pamm::protocols::baibai::BaibaiState,
     price_level_stream::state::{PriceLevelStreamState, QUOTE_TTL},
     tycho_common::simulation::protocol_sim::ProtocolSim,
 };
@@ -19,6 +20,19 @@ pub(super) fn serialize<S>(state: &Box<dyn ProtocolSim>, serializer: S) -> Resul
 where
     S: Serializer,
 {
+    // The envelope buffers tagged JSON as generic values. Its number model cannot
+    // represent the signed 128-bit inventory. Keep the SDK's typed JSON intact
+    // across caches and envelopes, then invoke its validating deserializer.
+    if let Some(baibai) = state.as_any().downcast_ref::<BaibaiState>() {
+        use serde::ser::SerializeStruct as _;
+        let mut wire = serializer.serialize_struct("BaibaiWire", 2)?;
+        wire.serialize_field("protocol", "BaibaiState")?;
+        wire.serialize_field(
+            "state_json",
+            &serde_json::to_string(baibai).map_err(serde::ser::Error::custom)?,
+        )?;
+        return wire.end();
+    }
     let Some(titan) = state.as_any().downcast_ref::<PriceLevelStreamState>() else {
         return state.serialize(serializer);
     };
@@ -49,6 +63,16 @@ where
     D: Deserializer<'de>,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
+    if value.get("protocol").and_then(serde_json::Value::as_str) == Some("BaibaiState") {
+        if let Some(raw) = value.get("state_json") {
+            let raw = raw
+                .as_str()
+                .ok_or_else(|| serde::de::Error::custom("expected BaiBai state JSON text"))?;
+            let baibai: BaibaiState =
+                serde_json::from_str(raw).map_err(serde::de::Error::custom)?;
+            return Ok(Box::new(baibai));
+        }
+    }
     let deadline = value.get(DEADLINE).and_then(serde_json::Value::as_u64);
     let mut state: Box<dyn ProtocolSim> =
         serde_json::from_value(value).map_err(serde::de::Error::custom)?;
@@ -147,9 +171,28 @@ mod tests {
     // cumulative inventory lies below i64::MIN and must survive cached JSON.
     #[test]
     fn baibai_inventory_is_exact_in_snapshots_and_deltas() {
-        let wire = include_bytes!("fixtures/baibai-v22-base.json");
-        let original: serde_json::Value = serde_json::from_slice(wire).unwrap();
-        let entry: BroadcasterStateEntry = serde_json::from_value(original.clone()).unwrap();
+        #[derive(Deserialize)]
+        struct Recorded {
+            #[serde(rename = "componentId")]
+            id: String,
+            component: tycho_simulation::protocol::models::ProtocolComponent,
+            state: RecordedState,
+        }
+        #[derive(Deserialize)]
+        struct RecordedState {
+            state: BaibaiState,
+        }
+        let sample: Recorded =
+            serde_json::from_slice(include_bytes!("fixtures/baibai-v22-base.json")).unwrap();
+        let original = sample.state.state;
+        let snapshot =
+            BroadcasterStateEntry::new(sample.id, sample.component, Box::new(original.clone()));
+        let buffered = serde_json::to_value(&snapshot).unwrap();
+        assert!(buffered["state"]["state_json"]
+            .as_str()
+            .unwrap()
+            .contains("-33614982130605863675"));
+        let entry: BroadcasterStateEntry = serde_json::from_value(buffered).unwrap();
         let delta = BroadcasterStateDelta::new(
             entry.component_id,
             BroadcasterBackend::PropAmm,
@@ -157,13 +200,9 @@ mod tests {
         );
         let replay: BroadcasterStateDelta =
             serde_json::from_slice(&serde_json::to_vec(&delta).unwrap()).unwrap();
-        let actual = serde_json::to_value(replay).unwrap();
-        assert_eq!(actual["state"], original["state"]);
         assert_eq!(
-            actual["state"]["state"]["vaults"][0]["cum_atoms"]
-                .as_number()
-                .and_then(serde_json::Number::as_i128),
-            Some(-33_614_982_130_605_863_675)
+            replay.state.as_any().downcast_ref::<BaibaiState>(),
+            Some(&original)
         );
     }
 
