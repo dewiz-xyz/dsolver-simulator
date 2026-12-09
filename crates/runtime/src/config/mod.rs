@@ -1206,8 +1206,12 @@ mod tests {
             .broadcaster_native_protocols()
             .contains(&ProtocolKind::UniswapV4Hooks));
         assert!(chain.chain_profile.broadcaster_vm_protocols().is_empty());
-        assert_eq!(chain.chain_profile.broadcaster_rfq_protocols().len(), 15);
-        assert_eq!(chain.chain_profile.broadcaster_only_rfq_protocols.len(), 11);
+        assert_eq!(chain.chain_profile.broadcaster_rfq_protocols().len(), 14);
+        assert_eq!(chain.chain_profile.broadcaster_only_rfq_protocols.len(), 10);
+        assert!(!chain
+            .chain_profile
+            .broadcaster_rfq_protocols()
+            .contains(&ProtocolKind::TitanJolt));
         assert!(!chain
             .chain_profile
             .native_protocols

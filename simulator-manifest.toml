@@ -253,7 +253,8 @@ vm_protocols = []
 # TODO: Liquorice simulation is wired, but our current router doesn't support it. We'll revisit it in the future.
 rfq_protocols = ["rfq:bebop", "rfq:native", "rfq:metric", "rfq:hashflow"]
 # Titan publishes independently of mined blocks. Metric uses its direct book feed once.
-broadcaster_only_rfq_protocols = ["rfq:euclid", "pricelevelstream:fermiswap", "pricelevelstream:kipseli", "pricelevelstream:bebop", "pricelevelstream:taurusfi", "pricelevelstream:tempest", "pricelevelstream:goliath", "pricelevelstream:stelaxis", "pricelevelstream:elzorro", "pricelevelstream:wilbrr", "pricelevelstream:jolt"]
+# Jolt is registered for builder-integrated consumers. Ordinary CoW settlement needs its price update in the same block.
+broadcaster_only_rfq_protocols = ["rfq:euclid", "pricelevelstream:fermiswap", "pricelevelstream:kipseli", "pricelevelstream:bebop", "pricelevelstream:taurusfi", "pricelevelstream:tempest", "pricelevelstream:goliath", "pricelevelstream:stelaxis", "pricelevelstream:elzorro", "pricelevelstream:wilbrr"]
 route_policy = "ethereum"
 
 [[chains]]
