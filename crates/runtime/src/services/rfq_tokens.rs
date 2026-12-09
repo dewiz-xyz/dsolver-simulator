@@ -124,7 +124,10 @@ impl RfqProviderTokens {
             "rfq:native"
             | "rfq:metric"
             | "rfq:euclid"
-            | tycho_simulation::pamm::protocols::baibai::PROTOCOL_SYSTEM => Ok(self.tycho().await),
+            | tycho_simulation::pamm::protocols::baibai::PROTOCOL_SYSTEM
+            | tycho_simulation::pamm::protocols::elfomofi::PROTOCOL_SYSTEM => {
+                Ok(self.tycho().await)
+            }
             other => bail!("Unknown RFQ protocol in chain profile: {other}"),
         }
     }

@@ -234,6 +234,8 @@ impl BroadcasterBackend {
             | ProtocolKind::NativeRfq => Self::Rfq,
             ProtocolKind::Metric
             | ProtocolKind::Baibai
+            | ProtocolKind::Elfomofi
+            | ProtocolKind::TitanJolt
             | ProtocolKind::TitanWilbrr
             | ProtocolKind::TitanFermiSwap
             | ProtocolKind::TitanKipseli
@@ -3015,6 +3017,8 @@ mod tests {
             ("rfq:bebop", BroadcasterBackend::Rfq),
             ("rfq:metric", BroadcasterBackend::PropAmm),
             ("pamm:baibai", BroadcasterBackend::PropAmm),
+            ("pamm:elfomofi", BroadcasterBackend::PropAmm),
+            ("pricelevelstream:jolt", BroadcasterBackend::PropAmm),
             ("baibai", BroadcasterBackend::PropAmm),
             ("pricelevelstream:bebop", BroadcasterBackend::PropAmm),
             (

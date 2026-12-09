@@ -45,7 +45,7 @@ and exposes HTTP endpoints for quotes and readiness. It uses `tycho-simulation` 
 The local analyzer records readiness, latency, and request evidence.
 
 `POST /encode` has been removed and returns `404 Not Found`. Consumers generate settlement
-calldata themselves. The workspace declares the `tycho-execution = "=0.555.1"` pin,
+calldata themselves. The workspace declares the `tycho-execution = "=0.557.1"` pin,
 but the simulator and broadcaster no longer build it. The private fork and vendored patch
 have been removed.
 
@@ -62,15 +62,15 @@ have been removed.
 | Common optional inputs | `RPC_URL`, `ENABLE_VM_POOLS`, `ENABLE_RFQ_POOLS`, `HOST`, `PORT` |
 | License | MIT |
 
-## Tycho 0.555.1 broadcasting
+## Tycho 0.557.1 broadcasting
 
 This branch preserves the current replay bootstrap API and enables 12 hosted on-chain feeds on Base and 21 on Ethereum. Balancer V2 and V3 are disabled. The Ethereum broadcaster subscribes to the three VM systems selected in the manifest.
 
-With `ENABLE_RFQ_POOLS=true`, Base broadcasts Bebop, Native, and Metric. BaiBai remains available as an opt-in integration. The default profile omits it because the deployed Base entrypoint and curve book differ from the implementations supported by Tycho 0.555.1. Ethereum broadcasts Bebop, Native, Metric, Euclid, Hashflow, and nine Titan propAMMs: FermiSwap, Kipseli, Bebop, TaurusFi, Tempest, Goliath, Stelaxis, ElZorro, and Wilbrr. The broadcaster takes FermiSwap’s router and gas estimate from Tycho’s named Titan registry. Metric uses the direct feed. Metric, BaiBai, and Titan books use the `prop_amm` partition. Direct Euclid, Native, Hashflow and Bebop use `rfq`. See the [partition rollout](docs/state_history.md#book-partition-rollout) for the reader and writer deployment sequence.
+With `ENABLE_RFQ_POOLS=true`, Base broadcasts Bebop, Native, Metric, BaiBai v2.2 and ElFomoFi. BaiBai and ElFomoFi read their books through the chain RPC. Ethereum broadcasts Bebop, Native, Metric, Euclid, Hashflow, and ten Titan propAMMs, including FermiSwap, Kipseli, Bebop, TaurusFi, Tempest, Goliath, Stelaxis, ElZorro, Wilbrr and Jolt. The broadcaster takes FermiSwap’s router and gas estimate from Tycho’s named Titan registry. Metric uses the direct feed. Metric, BaiBai, ElFomoFi and Titan books use the `prop_amm` partition. Direct Euclid, Native, Hashflow and Bebop use `rfq`. See the [partition rollout](docs/state_history.md#book-partition-rollout) for the reader and writer deployment sequence.
 
 Set `CHAIN_ID=8453` or `1`, and supply `BEBOP_KEY`, `NATIVE_API_KEY`, and `METRIC_API_KEY`. Ethereum also requires `HASHFLOW_USER` and `HASHFLOW_KEY`. Titan's public stream needs no API key. The optional `RFQ_MIN_TVL_USD` defaults to 100 USD for direct book providers.
 
-Consumers must use the matching Tycho 0.555.1 state format and bootstrap fresh snapshots during rollout. Titan snapshots and deltas preserve quote expiry; receiving or replaying a book does not renew it. Downstream consumers own routing and settlement encoding. Metric requires depth on the traded side. The [0.525.0 upgrade report](docs/tycho-simulation-upgrade-research.md) records the original source list and rollout tests.
+Consumers must use the matching Tycho 0.557.1 state format and bootstrap fresh snapshots during rollout. Titan snapshots and deltas preserve quote expiry; receiving or replaying a book does not renew it. Downstream consumers own routing and settlement encoding. Metric requires depth on the traded side. The [0.525.0 upgrade report](docs/tycho-simulation-upgrade-research.md) records the original source list and rollout tests.
 
 ## Quick Start
 

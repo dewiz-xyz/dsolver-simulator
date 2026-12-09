@@ -63,6 +63,14 @@ id = "pricelevelstream:wilbrr"
 backend = "rfq"
 
 [[protocols]]
+id = "pricelevelstream:jolt"
+backend = "rfq"
+
+[[protocols]]
+id = "pamm:elfomofi"
+backend = "rfq"
+
+[[protocols]]
 id = "rfq:euclid"
 backend = "rfq"
 
@@ -245,7 +253,7 @@ vm_protocols = []
 # TODO: Liquorice simulation is wired, but our current router doesn't support it. We'll revisit it in the future.
 rfq_protocols = ["rfq:bebop", "rfq:native", "rfq:metric", "rfq:hashflow"]
 # Titan publishes independently of mined blocks. Metric uses its direct book feed once.
-broadcaster_only_rfq_protocols = ["rfq:euclid", "pricelevelstream:fermiswap", "pricelevelstream:kipseli", "pricelevelstream:bebop", "pricelevelstream:taurusfi", "pricelevelstream:tempest", "pricelevelstream:goliath", "pricelevelstream:stelaxis", "pricelevelstream:elzorro", "pricelevelstream:wilbrr"]
+broadcaster_only_rfq_protocols = ["rfq:euclid", "pricelevelstream:fermiswap", "pricelevelstream:kipseli", "pricelevelstream:bebop", "pricelevelstream:taurusfi", "pricelevelstream:tempest", "pricelevelstream:goliath", "pricelevelstream:stelaxis", "pricelevelstream:elzorro", "pricelevelstream:wilbrr", "pricelevelstream:jolt"]
 route_policy = "ethereum"
 
 [[chains]]
@@ -276,6 +284,5 @@ native_protocols = [
 broadcaster_only_native_protocols = ["aerodrome_v1", "sushiswap_v2", "aero_basic", "aero_cl", "pancakeswap_infinity_cl", "lunarbase", "ekubo_v3"]
 vm_protocols = []
 rfq_protocols = ["rfq:bebop", "rfq:native", "rfq:metric"]
-# BaiBai stays opt-in until Tycho supports the current Base entrypoint and curve book.
-broadcaster_only_rfq_protocols = []
+broadcaster_only_rfq_protocols = ["pamm:baibai", "pamm:elfomofi"]
 route_policy = "base"

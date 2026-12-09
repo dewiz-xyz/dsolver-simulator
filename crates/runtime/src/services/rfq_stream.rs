@@ -23,6 +23,7 @@ use tycho_simulation::{
     },
     pamm::protocols::{
         baibai::{self, BaibaiFeedBuilder},
+        elfomofi::{self, feed::ElfomofiFeedBuilder},
         metric::feed::MetricFeedBuilder,
     },
     protocol::models::{ProtocolComponent, Update},
@@ -42,7 +43,7 @@ use crate::broadcaster::redis_publisher::current_time_ms;
 
 type StreamError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-const DIRECT_BOOK_PROVIDERS: [&str; 7] = [
+const DIRECT_BOOK_PROVIDERS: [&str; 8] = [
     "rfq:bebop",
     "rfq:hashflow",
     "rfq:liquorice",
@@ -50,6 +51,7 @@ const DIRECT_BOOK_PROVIDERS: [&str; 7] = [
     "rfq:metric",
     "rfq:euclid",
     baibai::PROTOCOL_SYSTEM,
+    elfomofi::PROTOCOL_SYSTEM,
 ];
 
 /// How long a provider waits before it starts its feed again.
@@ -175,6 +177,17 @@ fn spawn_provider_feed(
                     .rpc_url
                     .clone()
                     .ok_or_else(|| anyhow!("BaiBai requires the broadcaster Base RPC_URL"))?,
+            )
+            .build()?,
+        ),
+        elfomofi::PROTOCOL_SYSTEM => BookFeedStream::spawn(
+            protocol,
+            ElfomofiFeedBuilder::new(
+                book_config,
+                config
+                    .rpc_url
+                    .clone()
+                    .ok_or_else(|| anyhow!("ElFomoFi requires the broadcaster RPC_URL"))?,
             )
             .build()?,
         ),
@@ -858,9 +871,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a Base RPC_URL and live BaiBai curves"]
-    async fn live_base_baibai_broadcast() -> Result<()> {
-        live_book_broadcast(Chain::Base, &[ProtocolKind::Baibai]).await
+    #[ignore = "requires a Base RPC_URL and live BaiBai and ElFomoFi books"]
+    async fn live_base_baibai_and_elfomofi_broadcast() -> Result<()> {
+        live_book_broadcast(Chain::Base, &[ProtocolKind::Baibai, ProtocolKind::Elfomofi]).await
     }
 
     async fn live_book_broadcast(chain: Chain, protocols: &[ProtocolKind]) -> Result<()> {

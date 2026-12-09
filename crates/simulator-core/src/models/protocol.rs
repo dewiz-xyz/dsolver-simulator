@@ -1,6 +1,9 @@
 use std::fmt;
 
-use tycho_simulation::{pamm::protocols::baibai, protocol::models::ProtocolComponent};
+use tycho_simulation::{
+    pamm::protocols::{baibai, elfomofi},
+    protocol::models::ProtocolComponent,
+};
 
 pub const NATIVE: &str = "native";
 pub const VM: &str = "vm";
@@ -51,12 +54,14 @@ pub enum ProtocolKind {
     TitanStelaxis,
     TitanElZorro,
     TitanWilbrr,
+    TitanJolt,
     Euclid,
     Baibai,
+    Elfomofi,
 }
 
 impl ProtocolKind {
-    pub const ALL: [ProtocolKind; 45] = [
+    pub const ALL: [ProtocolKind; 47] = [
         ProtocolKind::UniswapV2,
         ProtocolKind::UniswapV3,
         ProtocolKind::UniswapV4,
@@ -100,8 +105,10 @@ impl ProtocolKind {
         ProtocolKind::TitanStelaxis,
         ProtocolKind::TitanElZorro,
         ProtocolKind::TitanWilbrr,
+        ProtocolKind::TitanJolt,
         ProtocolKind::Euclid,
         ProtocolKind::Baibai,
+        ProtocolKind::Elfomofi,
     ];
 
     /// A named venue on Titan's Ethereum price-level stream.
@@ -154,6 +161,8 @@ impl ProtocolKind {
             ProtocolKind::TitanStelaxis => "pricelevelstream:stelaxis",
             ProtocolKind::TitanElZorro => "pricelevelstream:elzorro",
             ProtocolKind::TitanWilbrr => "pricelevelstream:wilbrr",
+            ProtocolKind::TitanJolt => "pricelevelstream:jolt",
+            ProtocolKind::Elfomofi => elfomofi::PROTOCOL_SYSTEM,
             ProtocolKind::Euclid => "rfq:euclid",
             ProtocolKind::Baibai => baibai::PROTOCOL_SYSTEM,
         }
@@ -206,6 +215,7 @@ impl ProtocolKind {
             "native_relay_pool" => Some(ProtocolKind::NativeRfq),
             "metric_pool" => Some(ProtocolKind::Metric),
             "euclid_pool" => Some(ProtocolKind::Euclid),
+            "elfomofi_pair" => Some(ProtocolKind::Elfomofi),
             "baibai_pair" => Some(ProtocolKind::Baibai),
             "pancakeswap_infinity_bin_pool" => Some(ProtocolKind::PancakeswapInfinityBin),
             "lunarbase" => Some(ProtocolKind::LunarBase),
@@ -263,6 +273,8 @@ impl ProtocolKind {
             | "pricelevelstream:0x6e27bb694393840e253262361b79187d4899e9cf" => {
                 Some(ProtocolKind::TitanWilbrr)
             }
+            "pricelevelstream:jolt" => Some(ProtocolKind::TitanJolt),
+            elfomofi::PROTOCOL_SYSTEM => Some(ProtocolKind::Elfomofi),
             "rfq:euclid" => Some(ProtocolKind::Euclid),
             baibai::PROTOCOL_SYSTEM | "baibai" => Some(ProtocolKind::Baibai),
             _ => None,
@@ -289,7 +301,7 @@ mod tests {
 
     use super::*;
 
-    const CANONICAL_PROTOCOL_SYSTEM_CASES: [(&str, ProtocolKind); 45] = [
+    const CANONICAL_PROTOCOL_SYSTEM_CASES: [(&str, ProtocolKind); 47] = [
         ("uniswap_v2", ProtocolKind::UniswapV2),
         ("sushiswap_v2", ProtocolKind::SushiswapV2),
         ("pancakeswap_v2", ProtocolKind::PancakeswapV2),
@@ -339,11 +351,13 @@ mod tests {
         ("pricelevelstream:stelaxis", ProtocolKind::TitanStelaxis),
         ("pricelevelstream:elzorro", ProtocolKind::TitanElZorro),
         ("pricelevelstream:wilbrr", ProtocolKind::TitanWilbrr),
+        ("pricelevelstream:jolt", ProtocolKind::TitanJolt),
+        ("pamm:elfomofi", ProtocolKind::Elfomofi),
         ("rfq:euclid", ProtocolKind::Euclid),
         ("pamm:baibai", ProtocolKind::Baibai),
     ];
 
-    const CANONICAL_PROTOCOL_TYPE_CASES: [(&str, ProtocolKind); 22] = [
+    const CANONICAL_PROTOCOL_TYPE_CASES: [(&str, ProtocolKind); 23] = [
         ("uniswap_v2_pool", ProtocolKind::UniswapV2),
         ("sushiswap_v2_pool", ProtocolKind::SushiswapV2),
         ("pancakeswap_v2_pool", ProtocolKind::PancakeswapV2),
@@ -363,6 +377,7 @@ mod tests {
         ("metric_pool", ProtocolKind::Metric),
         ("euclid_pool", ProtocolKind::Euclid),
         ("baibai_pair", ProtocolKind::Baibai),
+        ("elfomofi_pair", ProtocolKind::Elfomofi),
         (
             "pancakeswap_infinity_bin_pool",
             ProtocolKind::PancakeswapInfinityBin,

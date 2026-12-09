@@ -99,7 +99,8 @@ mod tests {
                 "goliath",
                 "stelaxis",
                 "elzorro",
-                "wilbrr"
+                "wilbrr",
+                "jolt"
             ])
         );
         let registry = default_served_pamms();
@@ -117,11 +118,22 @@ mod tests {
     #[tokio::test]
     #[ignore = "reads Titan's public Ethereum WebSocket; requires network access and active books"]
     async fn live_ethereum_titan_broadcast() -> Result<()> {
+        live_titan_broadcast(&protocols()).await
+    }
+
+    #[tokio::test]
+    #[ignore = "reads Jolt's live Ethereum books from Titan"]
+    async fn live_jolt_broadcast() -> Result<()> {
+        live_titan_broadcast(&[ProtocolKind::TitanJolt]).await
+    }
+
+    async fn live_titan_broadcast(protocols: &[ProtocolKind]) -> Result<()> {
         let tokens: HashMap<_, _> = [
             ("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "WETH", 18),
             ("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "USDC", 6),
             ("0xdac17f958d2ee523a2206206994597c13d831ec7", "USDT", 6),
             ("0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", "WBTC", 8),
+            ("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf", "cbBTC", 8),
         ]
         .into_iter()
         .map(|(address, symbol, decimals)| {
@@ -137,8 +149,7 @@ mod tests {
             (token.address.clone(), token)
         })
         .collect();
-        let protocols = protocols();
-        let mut stream = build_titan_stream(Chain::Ethereum, &protocols, tokens)?;
+        let mut stream = build_titan_stream(Chain::Ethereum, protocols, tokens)?;
         let cache = BroadcasterSnapshotCache::new(1, vec![BroadcasterBackend::PropAmm]);
         let mut seen = HashSet::new();
         let mut components = HashMap::new();
