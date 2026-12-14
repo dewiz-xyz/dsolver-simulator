@@ -75,6 +75,14 @@ id = "rfq:euclid"
 backend = "rfq"
 
 [[protocols]]
+id = "pamm:hanji"
+backend = "rfq"
+
+[[protocols]]
+id = "pamm:liquidfi"
+backend = "rfq"
+
+[[protocols]]
 id = "pamm:baibai"
 backend = "rfq"
 
@@ -285,5 +293,5 @@ native_protocols = [
 broadcaster_only_native_protocols = ["aerodrome_v1", "sushiswap_v2", "aero_basic", "aero_cl", "pancakeswap_infinity_cl", "lunarbase", "ekubo_v3"]
 vm_protocols = []
 rfq_protocols = ["rfq:bebop", "rfq:native", "rfq:metric"]
-broadcaster_only_rfq_protocols = ["pamm:baibai", "pamm:elfomofi"]
+broadcaster_only_rfq_protocols = ["pamm:baibai", "pamm:elfomofi", "pamm:hanji", "pamm:liquidfi"]
 route_policy = "base"

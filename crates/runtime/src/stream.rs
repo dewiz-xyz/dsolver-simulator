@@ -478,7 +478,7 @@ async fn handle_broadcaster_update(
     None
 }
 
-fn broadcaster_update_is_empty(update: &TychoUpdate) -> bool {
+pub(crate) fn broadcaster_update_is_empty(update: &TychoUpdate) -> bool {
     update.states.is_empty()
         && update.new_pairs.is_empty()
         && update.removed_pairs.is_empty()

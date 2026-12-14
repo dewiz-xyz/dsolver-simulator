@@ -24,6 +24,8 @@ use tycho_simulation::{
     pamm::protocols::{
         baibai::{self, BaibaiFeedBuilder},
         elfomofi::{self, feed::ElfomofiFeedBuilder},
+        hanji::{self, HanjiFeedBuilder},
+        liquidfi::{self, feed::LiquidfiFeedBuilder},
         metric::feed::MetricFeedBuilder,
     },
     protocol::models::{ProtocolComponent, Update},
@@ -43,7 +45,7 @@ use crate::broadcaster::redis_publisher::current_time_ms;
 
 type StreamError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-const DIRECT_BOOK_PROVIDERS: [&str; 8] = [
+const DIRECT_BOOK_PROVIDERS: [&str; 10] = [
     "rfq:bebop",
     "rfq:hashflow",
     "rfq:liquorice",
@@ -52,6 +54,8 @@ const DIRECT_BOOK_PROVIDERS: [&str; 8] = [
     "rfq:euclid",
     baibai::PROTOCOL_SYSTEM,
     elfomofi::PROTOCOL_SYSTEM,
+    hanji::PROTOCOL_SYSTEM,
+    liquidfi::PROTOCOL_SYSTEM,
 ];
 
 /// How long a provider waits before it starts its feed again.
@@ -127,6 +131,15 @@ fn spawn_provider_feed(
     quote_tokens: Arc<HashSet<Bytes>>,
     config: &RFQConfig,
 ) -> Result<BookFeedStream> {
+    // Original integration using the Base RPC and Tycho book builder pattern.
+    // Keep an unavailable RPC local to the provider being started.
+    let book_rpc = || {
+        config
+            .rpc_url
+            .clone()
+            .filter(|url| !url.trim().is_empty())
+            .ok_or_else(|| anyhow!("{protocol} requires the broadcaster RPC_URL"))
+    };
     let feed = match protocol {
         "rfq:bebop" => BookFeedStream::spawn(
             protocol,
@@ -171,25 +184,20 @@ fn spawn_provider_feed(
         ),
         baibai::PROTOCOL_SYSTEM => BookFeedStream::spawn(
             protocol,
-            BaibaiFeedBuilder::new(
-                book_config,
-                config
-                    .rpc_url
-                    .clone()
-                    .ok_or_else(|| anyhow!("BaiBai requires the broadcaster Base RPC_URL"))?,
-            )
-            .build()?,
+            BaibaiFeedBuilder::new(book_config, book_rpc()?).build()?,
         ),
         elfomofi::PROTOCOL_SYSTEM => BookFeedStream::spawn(
             protocol,
-            ElfomofiFeedBuilder::new(
-                book_config,
-                config
-                    .rpc_url
-                    .clone()
-                    .ok_or_else(|| anyhow!("ElFomoFi requires the broadcaster RPC_URL"))?,
-            )
-            .build()?,
+            ElfomofiFeedBuilder::new(book_config, book_rpc()?).build()?,
+        ),
+        hanji::PROTOCOL_SYSTEM => BookFeedStream::spawn(
+            protocol,
+            HanjiFeedBuilder::new(book_config, book_rpc()?).build()?,
+        ),
+        // Standard prices only. Voucher pricing is specific to an execution router.
+        liquidfi::PROTOCOL_SYSTEM => BookFeedStream::spawn(
+            protocol,
+            LiquidfiFeedBuilder::new(book_config, book_rpc()?).build()?,
         ),
         "rfq:metric" => BookFeedStream::spawn(
             protocol,
@@ -484,6 +492,52 @@ mod tests {
         let mut result = Books::new();
         result.extend(books);
         BookSnapshot::received_now(result)
+    }
+
+    // Original synthetic book. Exercise a priced Hanji fill independently of live depth.
+    #[tokio::test]
+    async fn hanji_native_fill_survives_the_base_wire() -> Result<()> {
+        let base = Chain::Base.native_token();
+        let quote = Token::new(&Bytes::from([2u8; 20]), "USDC", 6, 0, &[], Chain::Base, 100);
+        let id = Bytes::from([3u8; 20]);
+        let state = serde_json::from_value::<hanji::HanjiState>(json!({
+            "orderbook": id, "base_token": base, "quote_token": quote,
+            "scaling_x": "1000000000000000", "scaling_y": "1", "fee_rate": 0,
+            "gas": {"first_level": 120000, "per_further_level": 10000},
+            "asks": [], "bids": [{"price": "3000000", "shares": "2000"}]
+        }))?;
+        let component = ProtocolComponent::new(
+            id,
+            hanji::PROTOCOL_SYSTEM.to_owned(),
+            "hanji_pool".to_owned(),
+            Chain::Base,
+            vec![base.clone(), quote.clone()],
+            Vec::new(),
+            HashMap::new(),
+            Bytes::default(),
+            NaiveDateTime::default(),
+        );
+        let book = Book {
+            component,
+            state: Arc::new(state),
+            updated_at: None,
+        };
+        let update = ProviderBooks::default()
+            .replace(hanji::PROTOCOL_SYSTEM, Some(snapshot(vec![book])))
+            .ok_or_else(|| anyhow!("missing Hanji update"))?;
+        let cache = BroadcasterSnapshotCache::new(8453, vec![BroadcasterBackend::PropAmm]);
+        let message = cache.apply_update(&update).await?;
+        let replay: BroadcasterUpdateMessage =
+            serde_json::from_slice(&serde_json::to_vec(&message)?)?;
+        let partition = &replay.partitions[0];
+        assert_eq!(partition.backend, BroadcasterBackend::PropAmm);
+        let fill = partition.new_pairs[0].state.get_amount_out(
+            BigUint::from(1_000_000_000_000_000_000u64),
+            &base,
+            &quote,
+        )?;
+        assert_eq!(fill.amount, BigUint::from(3_000_000_000u64));
+        Ok(())
     }
 
     #[tokio::test]
@@ -871,9 +925,18 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a Base RPC_URL and live BaiBai and ElFomoFi books"]
-    async fn live_base_baibai_and_elfomofi_broadcast() -> Result<()> {
-        live_book_broadcast(Chain::Base, &[ProtocolKind::Baibai, ProtocolKind::Elfomofi]).await
+    #[ignore = "requires a Base RPC_URL and live on-chain books"]
+    async fn live_base_pamm_broadcast() -> Result<()> {
+        live_book_broadcast(
+            Chain::Base,
+            &[
+                ProtocolKind::Baibai,
+                ProtocolKind::Elfomofi,
+                ProtocolKind::Hanji,
+                ProtocolKind::Liquidfi,
+            ],
+        )
+        .await
     }
 
     async fn live_book_broadcast(chain: Chain, protocols: &[ProtocolKind]) -> Result<()> {
@@ -955,6 +1018,10 @@ mod tests {
                     .await
                     .ok_or_else(|| anyhow!("RFQ feed ended"))?
                     .map_err(|error| anyhow!("RFQ feed failed: {error}"))?;
+                // As in the supervisor, a liveness-only update has no wire payload.
+                if crate::stream::broadcaster_update_is_empty(&update) {
+                    continue;
+                }
                 let published = cache.apply_update(&update).await?;
                 let replay: BroadcasterUpdateMessage =
                     serde_json::from_slice(&serde_json::to_vec(&published)?)?;
@@ -963,6 +1030,9 @@ mod tests {
             anyhow::Ok(())
         })
         .await??;
+        for protocol in protocols {
+            assert!(seen.contains(protocol.as_str()), "missing {protocol}");
+        }
         Ok(())
     }
     fn verify_live_update(
@@ -971,6 +1041,14 @@ mod tests {
     ) -> Result<Vec<String>> {
         let mut providers = Vec::new();
         for partition in replay.partitions {
+            // All three Hanji books can be empty. In that case require a real,
+            // provider-specific observation to survive the wire round-trip.
+            if partition.sync_statuses.contains_key(hanji::PROTOCOL_SYSTEM) {
+                assert_eq!(partition.backend, BroadcasterBackend::PropAmm);
+                assert!(update.sync_states.contains_key(hanji::PROTOCOL_SYSTEM));
+                providers.push(hanji::PROTOCOL_SYSTEM.to_string());
+                eprintln!("Live broadcast round-trip: pamm:hanji empty book");
+            }
             for entry in partition.new_pairs {
                 let component = &entry.component;
                 assert_eq!(

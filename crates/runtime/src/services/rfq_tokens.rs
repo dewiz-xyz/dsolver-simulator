@@ -121,11 +121,19 @@ impl RfqProviderTokens {
                 Ok(tokens)
             }
             "rfq:hashflow" => Ok(self.hashflow.as_ref().clone()),
+            tycho_simulation::pamm::protocols::hanji::PROTOCOL_SYSTEM => {
+                // Hanji publishes the native ETH side even where the CLOB names WETH.
+                let mut tokens = self.tycho().await;
+                let native = self.chain.native_token();
+                tokens.entry(native.address.clone()).or_insert(native);
+                Ok(tokens)
+            }
             "rfq:native"
             | "rfq:metric"
             | "rfq:euclid"
             | tycho_simulation::pamm::protocols::baibai::PROTOCOL_SYSTEM
-            | tycho_simulation::pamm::protocols::elfomofi::PROTOCOL_SYSTEM => {
+            | tycho_simulation::pamm::protocols::elfomofi::PROTOCOL_SYSTEM
+            | tycho_simulation::pamm::protocols::liquidfi::PROTOCOL_SYSTEM => {
                 Ok(self.tycho().await)
             }
             other => bail!("Unknown RFQ protocol in chain profile: {other}"),
@@ -400,6 +408,16 @@ mod tests {
             liquorice_user: "",
             liquorice_key: "",
         })
+    }
+
+    #[tokio::test]
+    async fn hanji_gets_native_eth_without_mutating_the_shared_token_set() -> Result<()> {
+        let tokens = provider_tokens("", Duration::from_secs(1))?;
+        let native = Chain::Base.native_token();
+        let served = tokens.for_provider("pamm:hanji").await?;
+        assert_eq!(served.get(&native.address), Some(&native));
+        assert!(!tokens.tycho().await.contains_key(&native.address));
+        Ok(())
     }
 
     async fn bebop_error(reply: TokenEndpointReply) -> Result<String> {

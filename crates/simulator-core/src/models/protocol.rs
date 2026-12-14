@@ -1,7 +1,7 @@
 use std::fmt;
 
 use tycho_simulation::{
-    pamm::protocols::{baibai, elfomofi},
+    pamm::protocols::{baibai, elfomofi, hanji, liquidfi},
     protocol::models::ProtocolComponent,
 };
 
@@ -58,10 +58,12 @@ pub enum ProtocolKind {
     Euclid,
     Baibai,
     Elfomofi,
+    Hanji,
+    Liquidfi,
 }
 
 impl ProtocolKind {
-    pub const ALL: [ProtocolKind; 47] = [
+    pub const ALL: [ProtocolKind; 49] = [
         ProtocolKind::UniswapV2,
         ProtocolKind::UniswapV3,
         ProtocolKind::UniswapV4,
@@ -109,6 +111,8 @@ impl ProtocolKind {
         ProtocolKind::Euclid,
         ProtocolKind::Baibai,
         ProtocolKind::Elfomofi,
+        ProtocolKind::Hanji,
+        ProtocolKind::Liquidfi,
     ];
 
     /// A named venue on Titan's Ethereum price-level stream.
@@ -163,6 +167,8 @@ impl ProtocolKind {
             ProtocolKind::TitanWilbrr => "pricelevelstream:wilbrr",
             ProtocolKind::TitanJolt => "pricelevelstream:jolt",
             ProtocolKind::Elfomofi => elfomofi::PROTOCOL_SYSTEM,
+            ProtocolKind::Hanji => hanji::PROTOCOL_SYSTEM,
+            ProtocolKind::Liquidfi => liquidfi::PROTOCOL_SYSTEM,
             ProtocolKind::Euclid => "rfq:euclid",
             ProtocolKind::Baibai => baibai::PROTOCOL_SYSTEM,
         }
@@ -216,6 +222,8 @@ impl ProtocolKind {
             "metric_pool" => Some(ProtocolKind::Metric),
             "euclid_pool" => Some(ProtocolKind::Euclid),
             "elfomofi_pair" => Some(ProtocolKind::Elfomofi),
+            "hanji_orderbook" => Some(ProtocolKind::Hanji),
+            "liquidfi_pair" => Some(ProtocolKind::Liquidfi),
             "baibai_pair" => Some(ProtocolKind::Baibai),
             "pancakeswap_infinity_bin_pool" => Some(ProtocolKind::PancakeswapInfinityBin),
             "lunarbase" => Some(ProtocolKind::LunarBase),
@@ -275,6 +283,8 @@ impl ProtocolKind {
             }
             "pricelevelstream:jolt" => Some(ProtocolKind::TitanJolt),
             elfomofi::PROTOCOL_SYSTEM => Some(ProtocolKind::Elfomofi),
+            hanji::PROTOCOL_SYSTEM => Some(ProtocolKind::Hanji),
+            liquidfi::PROTOCOL_SYSTEM => Some(ProtocolKind::Liquidfi),
             "rfq:euclid" => Some(ProtocolKind::Euclid),
             baibai::PROTOCOL_SYSTEM | "baibai" => Some(ProtocolKind::Baibai),
             _ => None,
@@ -301,7 +311,7 @@ mod tests {
 
     use super::*;
 
-    const CANONICAL_PROTOCOL_SYSTEM_CASES: [(&str, ProtocolKind); 47] = [
+    const CANONICAL_PROTOCOL_SYSTEM_CASES: [(&str, ProtocolKind); 49] = [
         ("uniswap_v2", ProtocolKind::UniswapV2),
         ("sushiswap_v2", ProtocolKind::SushiswapV2),
         ("pancakeswap_v2", ProtocolKind::PancakeswapV2),
@@ -353,11 +363,13 @@ mod tests {
         ("pricelevelstream:wilbrr", ProtocolKind::TitanWilbrr),
         ("pricelevelstream:jolt", ProtocolKind::TitanJolt),
         ("pamm:elfomofi", ProtocolKind::Elfomofi),
+        ("pamm:hanji", ProtocolKind::Hanji),
+        ("pamm:liquidfi", ProtocolKind::Liquidfi),
         ("rfq:euclid", ProtocolKind::Euclid),
         ("pamm:baibai", ProtocolKind::Baibai),
     ];
 
-    const CANONICAL_PROTOCOL_TYPE_CASES: [(&str, ProtocolKind); 23] = [
+    const CANONICAL_PROTOCOL_TYPE_CASES: [(&str, ProtocolKind); 25] = [
         ("uniswap_v2_pool", ProtocolKind::UniswapV2),
         ("sushiswap_v2_pool", ProtocolKind::SushiswapV2),
         ("pancakeswap_v2_pool", ProtocolKind::PancakeswapV2),
@@ -378,6 +390,8 @@ mod tests {
         ("euclid_pool", ProtocolKind::Euclid),
         ("baibai_pair", ProtocolKind::Baibai),
         ("elfomofi_pair", ProtocolKind::Elfomofi),
+        ("hanji_orderbook", ProtocolKind::Hanji),
+        ("liquidfi_pair", ProtocolKind::Liquidfi),
         (
             "pancakeswap_infinity_bin_pool",
             ProtocolKind::PancakeswapInfinityBin,

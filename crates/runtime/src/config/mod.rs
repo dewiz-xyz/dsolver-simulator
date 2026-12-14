@@ -1303,7 +1303,12 @@ mod tests {
             .contains(&ProtocolKind::Liquorice));
         assert_eq!(
             chain.chain_profile.broadcaster_only_rfq_protocols,
-            [ProtocolKind::Baibai, ProtocolKind::Elfomofi]
+            [
+                ProtocolKind::Baibai,
+                ProtocolKind::Elfomofi,
+                ProtocolKind::Hanji,
+                ProtocolKind::Liquidfi
+            ]
         );
         assert!(chain.liquorice_url.is_none());
         assert!(chain.chain_profile.erc4626_pair_policies.is_empty());

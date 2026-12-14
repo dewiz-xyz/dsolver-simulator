@@ -7978,9 +7978,8 @@ dependencies = [
 
 [[package]]
 name = "tycho-client"
-version = "0.557.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7d220fb0a25e8b3c0ccd3047519b365adf582c426c767201f18071f62a1c90a"
+version = "0.563.1"
+source = "git+https://github.com/propeller-heads/tycho?rev=fbd1f9c25af30bbdf9aa1c0ef0b39edd00dffb18#fbd1f9c25af30bbdf9aa1c0ef0b39edd00dffb18"
 dependencies = [
  "async-trait",
  "backoff",
@@ -8009,9 +8008,8 @@ dependencies = [
 
 [[package]]
 name = "tycho-common"
-version = "0.557.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ccd2a74ebb400509689de8db4d0557ebe33685371a625c6ef308854cc8240ed"
+version = "0.563.1"
+source = "git+https://github.com/propeller-heads/tycho?rev=fbd1f9c25af30bbdf9aa1c0ef0b39edd00dffb18#fbd1f9c25af30bbdf9aa1c0ef0b39edd00dffb18"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -8038,9 +8036,8 @@ dependencies = [
 
 [[package]]
 name = "tycho-ethereum"
-version = "0.557.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c52ca76baa2d5c483e782f3b815cdffb79b8368246e299286b04eda8f69873fd"
+version = "0.563.1"
+source = "git+https://github.com/propeller-heads/tycho?rev=fbd1f9c25af30bbdf9aa1c0ef0b39edd00dffb18#fbd1f9c25af30bbdf9aa1c0ef0b39edd00dffb18"
 dependencies = [
  "alloy",
  "async-trait",
@@ -8060,9 +8057,8 @@ dependencies = [
 
 [[package]]
 name = "tycho-simulation"
-version = "0.557.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc4d7f60e8d6f46fe9e69917813e236840625b6a34b3430a8bed59b28d2370b7"
+version = "0.563.1"
+source = "git+https://github.com/propeller-heads/tycho?rev=fbd1f9c25af30bbdf9aa1c0ef0b39edd00dffb18#fbd1f9c25af30bbdf9aa1c0ef0b39edd00dffb18"
 dependencies = [
  "alloy",
  "alloy-chains",

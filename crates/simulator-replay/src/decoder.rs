@@ -187,6 +187,8 @@ impl DecoderConfig {
                     ProtocolKind::Metric,
                     ProtocolKind::Baibai,
                     ProtocolKind::Elfomofi,
+                    ProtocolKind::Hanji,
+                    ProtocolKind::Liquidfi,
                     ProtocolKind::TitanJolt,
                     ProtocolKind::TitanWilbrr,
                     ProtocolKind::TitanFermiSwap,

@@ -235,6 +235,8 @@ impl BroadcasterBackend {
             ProtocolKind::Metric
             | ProtocolKind::Baibai
             | ProtocolKind::Elfomofi
+            | ProtocolKind::Hanji
+            | ProtocolKind::Liquidfi
             | ProtocolKind::TitanJolt
             | ProtocolKind::TitanWilbrr
             | ProtocolKind::TitanFermiSwap
@@ -3018,6 +3020,8 @@ mod tests {
             ("rfq:metric", BroadcasterBackend::PropAmm),
             ("pamm:baibai", BroadcasterBackend::PropAmm),
             ("pamm:elfomofi", BroadcasterBackend::PropAmm),
+            ("pamm:hanji", BroadcasterBackend::PropAmm),
+            ("pamm:liquidfi", BroadcasterBackend::PropAmm),
             ("pricelevelstream:jolt", BroadcasterBackend::PropAmm),
             ("baibai", BroadcasterBackend::PropAmm),
             ("pricelevelstream:bebop", BroadcasterBackend::PropAmm),
