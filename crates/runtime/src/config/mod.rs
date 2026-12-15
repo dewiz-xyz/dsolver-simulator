@@ -1206,8 +1206,12 @@ mod tests {
             .broadcaster_native_protocols()
             .contains(&ProtocolKind::UniswapV4Hooks));
         assert!(chain.chain_profile.broadcaster_vm_protocols().is_empty());
-        assert_eq!(chain.chain_profile.broadcaster_rfq_protocols().len(), 12);
-        assert_eq!(chain.chain_profile.broadcaster_only_rfq_protocols.len(), 8);
+        assert_eq!(chain.chain_profile.broadcaster_rfq_protocols().len(), 14);
+        assert_eq!(chain.chain_profile.broadcaster_only_rfq_protocols.len(), 10);
+        assert!(!chain
+            .chain_profile
+            .broadcaster_rfq_protocols()
+            .contains(&ProtocolKind::TitanJolt));
         assert!(!chain
             .chain_profile
             .native_protocols
@@ -1297,6 +1301,10 @@ mod tests {
             .chain_profile
             .rfq_protocols
             .contains(&ProtocolKind::Liquorice));
+        assert_eq!(
+            chain.chain_profile.broadcaster_only_rfq_protocols,
+            [ProtocolKind::Baibai, ProtocolKind::Elfomofi]
+        );
         assert!(chain.liquorice_url.is_none());
         assert!(chain.chain_profile.erc4626_pair_policies.is_empty());
     }

@@ -766,6 +766,7 @@ fn rfq_provider_tokens(
 
 fn rfq_config(config: &BroadcasterConfig) -> RFQConfig {
     RFQConfig {
+        rpc_url: config.rpc_url.clone(),
         native_key: config.native_key.clone(),
         metric_key: config.metric_key.clone(),
         min_tvl_usd: config.rfq_min_tvl_usd,

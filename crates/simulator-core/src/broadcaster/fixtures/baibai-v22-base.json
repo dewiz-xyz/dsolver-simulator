@@ -1,0 +1,90 @@
+{
+  "componentId": "0x70616d6d3a6261696261694200000000000000000000000000000000000006833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+  "component": {
+    "address": "0x",
+    "id": "0x70616d6d3a6261696261694200000000000000000000000000000000000006833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "tokens": [
+      {
+        "address": "0x4200000000000000000000000000000000000006",
+        "symbol": "WETH",
+        "decimals": 18,
+        "tax": 0,
+        "gas": [],
+        "chain": "base",
+        "quality": 100
+      },
+      {
+        "address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        "symbol": "USDC",
+        "decimals": 6,
+        "tax": 0,
+        "gas": [],
+        "chain": "base",
+        "quality": 100
+      }
+    ],
+    "protocol_system": "pamm:baibai",
+    "protocol_type_name": "baibai_pair",
+    "chain": "base",
+    "contract_ids": [],
+    "static_attributes": {
+      "quote": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+      "base": "0x4200000000000000000000000000000000000006"
+    },
+    "creation_tx": "0x",
+    "created_at": "1970-01-01T00:00:00"
+  },
+  "state": {
+    "protocol": "BaibaiState",
+    "state": {
+      "base_token": {
+        "address": "0x4200000000000000000000000000000000000006",
+        "symbol": "WETH",
+        "decimals": 18,
+        "tax": 0,
+        "gas": [],
+        "chain": "base",
+        "quality": 100
+      },
+      "quote_token": {
+        "address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        "symbol": "USDC",
+        "decimals": 6,
+        "tax": 0,
+        "gas": [],
+        "chain": "base",
+        "quality": 100
+      },
+      "block_number": 68120451,
+      "vaults": [
+        {
+          "vault": "0x96386042b06da6886a0d815c56dc52f5500c3f5c",
+          "pricer": "0x300ef1f776184bf0d191ed81c70a98963eb720cb",
+          "pricer_version": 1,
+          "has_b20": false,
+          "ref_sqrt_x96": "0x27e0326895437deac6112",
+          "ref_epoch": 23,
+          "band_ppm": 25000,
+          "offset_step_ppb": 625,
+          "lot": 100000000000000,
+          "min_cliff_blocks": 17,
+          "max_age_blocks": 3600,
+          "age_step_pips": 100,
+          "age_slope_pips_per_block": 2,
+          "protocol_fee_pips": 0,
+          "priority_tip_floor_mwei": 25,
+          "priority_pips_per_mwei": 100,
+          "priority_cap_pips": 2500,
+          "caller_surcharge_pips": 0,
+          "cum_atoms": -33614982130605863675,
+          "protocol_fees_owed": 0,
+          "base_bucket_avail": "0x1158e460913d00000",
+          "quote_bucket_avail": "0x9502f9000",
+          "free_base": "0x17f22da20a169470",
+          "free_quote": "0x95010df5",
+          "word": "0x40f6e010513089d07d158ea52556465021dfffffffffffadeeb170000000000"
+        }
+      ]
+    }
+  }
+}

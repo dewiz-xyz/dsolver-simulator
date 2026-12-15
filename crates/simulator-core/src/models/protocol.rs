@@ -1,6 +1,9 @@
 use std::fmt;
 
-use tycho_simulation::protocol::models::ProtocolComponent;
+use tycho_simulation::{
+    pamm::protocols::{baibai, elfomofi},
+    protocol::models::ProtocolComponent,
+};
 
 pub const NATIVE: &str = "native";
 pub const VM: &str = "vm";
@@ -50,10 +53,15 @@ pub enum ProtocolKind {
     TitanGoliath,
     TitanStelaxis,
     TitanElZorro,
+    TitanWilbrr,
+    TitanJolt,
+    Euclid,
+    Baibai,
+    Elfomofi,
 }
 
 impl ProtocolKind {
-    pub const ALL: [ProtocolKind; 42] = [
+    pub const ALL: [ProtocolKind; 47] = [
         ProtocolKind::UniswapV2,
         ProtocolKind::UniswapV3,
         ProtocolKind::UniswapV4,
@@ -96,6 +104,11 @@ impl ProtocolKind {
         ProtocolKind::TitanGoliath,
         ProtocolKind::TitanStelaxis,
         ProtocolKind::TitanElZorro,
+        ProtocolKind::TitanWilbrr,
+        ProtocolKind::TitanJolt,
+        ProtocolKind::Euclid,
+        ProtocolKind::Baibai,
+        ProtocolKind::Elfomofi,
     ];
 
     /// A named venue on Titan's Ethereum price-level stream.
@@ -147,13 +160,18 @@ impl ProtocolKind {
             ProtocolKind::TitanGoliath => "pricelevelstream:goliath",
             ProtocolKind::TitanStelaxis => "pricelevelstream:stelaxis",
             ProtocolKind::TitanElZorro => "pricelevelstream:elzorro",
+            ProtocolKind::TitanWilbrr => "pricelevelstream:wilbrr",
+            ProtocolKind::TitanJolt => "pricelevelstream:jolt",
+            ProtocolKind::Elfomofi => elfomofi::PROTOCOL_SYSTEM,
+            ProtocolKind::Euclid => "rfq:euclid",
+            ProtocolKind::Baibai => baibai::PROTOCOL_SYSTEM,
         }
     }
 
     /// Accepts an exact Tycho protocol system name without normalizing aliases.
     /// Use this at selection boundaries so a different wire identity is not selected.
     pub fn from_canonical_protocol_system(name: &str) -> Option<Self> {
-        Self::from_protocol_system(name)
+        Self::from_protocol_system(name).filter(|kind| kind.as_str() == name)
     }
 
     pub fn from_component(component: &ProtocolComponent) -> Option<Self> {
@@ -196,6 +214,9 @@ impl ProtocolKind {
             "bebop_pool" => Some(ProtocolKind::Bebop),
             "native_relay_pool" => Some(ProtocolKind::NativeRfq),
             "metric_pool" => Some(ProtocolKind::Metric),
+            "euclid_pool" => Some(ProtocolKind::Euclid),
+            "elfomofi_pair" => Some(ProtocolKind::Elfomofi),
+            "baibai_pair" => Some(ProtocolKind::Baibai),
             "pancakeswap_infinity_bin_pool" => Some(ProtocolKind::PancakeswapInfinityBin),
             "lunarbase" => Some(ProtocolKind::LunarBase),
             "liquorice_pool" => Some(ProtocolKind::Liquorice),
@@ -203,7 +224,7 @@ impl ProtocolKind {
         }
     }
 
-    fn from_protocol_system(name: &str) -> Option<Self> {
+    pub(crate) fn from_protocol_system(name: &str) -> Option<Self> {
         match name {
             "uniswap_v2" => Some(ProtocolKind::UniswapV2),
             "sushiswap_v2" => Some(ProtocolKind::SushiswapV2),
@@ -247,6 +268,15 @@ impl ProtocolKind {
             "pricelevelstream:goliath" => Some(ProtocolKind::TitanGoliath),
             "pricelevelstream:stelaxis" => Some(ProtocolKind::TitanStelaxis),
             "pricelevelstream:elzorro" => Some(ProtocolKind::TitanElZorro),
+            // Tycho 0.539 recorded Wilbrr under its former address.
+            "pricelevelstream:wilbrr"
+            | "pricelevelstream:0x6e27bb694393840e253262361b79187d4899e9cf" => {
+                Some(ProtocolKind::TitanWilbrr)
+            }
+            "pricelevelstream:jolt" => Some(ProtocolKind::TitanJolt),
+            elfomofi::PROTOCOL_SYSTEM => Some(ProtocolKind::Elfomofi),
+            "rfq:euclid" => Some(ProtocolKind::Euclid),
+            baibai::PROTOCOL_SYSTEM | "baibai" => Some(ProtocolKind::Baibai),
             _ => None,
         }
     }
@@ -271,7 +301,7 @@ mod tests {
 
     use super::*;
 
-    const CANONICAL_PROTOCOL_SYSTEM_CASES: [(&str, ProtocolKind); 42] = [
+    const CANONICAL_PROTOCOL_SYSTEM_CASES: [(&str, ProtocolKind); 47] = [
         ("uniswap_v2", ProtocolKind::UniswapV2),
         ("sushiswap_v2", ProtocolKind::SushiswapV2),
         ("pancakeswap_v2", ProtocolKind::PancakeswapV2),
@@ -320,9 +350,14 @@ mod tests {
         ("pricelevelstream:goliath", ProtocolKind::TitanGoliath),
         ("pricelevelstream:stelaxis", ProtocolKind::TitanStelaxis),
         ("pricelevelstream:elzorro", ProtocolKind::TitanElZorro),
+        ("pricelevelstream:wilbrr", ProtocolKind::TitanWilbrr),
+        ("pricelevelstream:jolt", ProtocolKind::TitanJolt),
+        ("pamm:elfomofi", ProtocolKind::Elfomofi),
+        ("rfq:euclid", ProtocolKind::Euclid),
+        ("pamm:baibai", ProtocolKind::Baibai),
     ];
 
-    const CANONICAL_PROTOCOL_TYPE_CASES: [(&str, ProtocolKind); 20] = [
+    const CANONICAL_PROTOCOL_TYPE_CASES: [(&str, ProtocolKind); 23] = [
         ("uniswap_v2_pool", ProtocolKind::UniswapV2),
         ("sushiswap_v2_pool", ProtocolKind::SushiswapV2),
         ("pancakeswap_v2_pool", ProtocolKind::PancakeswapV2),
@@ -340,6 +375,9 @@ mod tests {
         ("bebop_pool", ProtocolKind::Bebop),
         ("native_relay_pool", ProtocolKind::NativeRfq),
         ("metric_pool", ProtocolKind::Metric),
+        ("euclid_pool", ProtocolKind::Euclid),
+        ("baibai_pair", ProtocolKind::Baibai),
+        ("elfomofi_pair", ProtocolKind::Elfomofi),
         (
             "pancakeswap_infinity_bin_pool",
             ProtocolKind::PancakeswapInfinityBin,
@@ -429,6 +467,20 @@ mod tests {
             .chain(["future_protocol", "uniswap_v2_pool"])
         {
             assert_eq!(ProtocolKind::from_canonical_protocol_system(name), None);
+        }
+    }
+
+    #[test]
+    fn retired_book_ids_are_readable_but_cannot_select_live_feeds() {
+        for (old, kind) in [
+            (
+                "pricelevelstream:0x6e27bb694393840e253262361b79187d4899e9cf",
+                ProtocolKind::TitanWilbrr,
+            ),
+            ("baibai", ProtocolKind::Baibai),
+        ] {
+            assert_eq!(ProtocolKind::from_canonical_protocol_system(old), None);
+            assert_eq!(ProtocolKind::from_protocol_hint(old), Some(kind));
         }
     }
 
