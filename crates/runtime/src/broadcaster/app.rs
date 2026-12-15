@@ -1332,6 +1332,79 @@ mod tests {
         assert_eq!(rfq_configured_backends(&config), None);
     }
 
+    fn shipped_base_bebop() -> anyhow::Result<BroadcasterConfig> {
+        use crate::config::{load_manifest_registries, resolve_chain_config, MANIFEST_PATH};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(MANIFEST_PATH);
+        let base = resolve_chain_config(&load_manifest_registries(&path)?, 8453, None)?;
+        Ok(BroadcasterConfig {
+            chain_profile: base.chain_profile,
+            bebop_url: base.bebop_url,
+            ..test_config()
+        })
+    }
+
+    #[test]
+    fn shipped_base_selects_direct_bebop_in_the_rfq_partition() -> anyhow::Result<()> {
+        let config = shipped_base_bebop()?;
+        assert_eq!(config.chain_profile.chain, Chain::Base);
+        assert_eq!(config.bebop_url, "https://api.bebop.xyz/pmm/base/v3/tokens");
+        let providers = config.chain_profile.broadcaster_rfq_protocols();
+        assert!(providers.contains(&ProtocolKind::Bebop));
+        assert!(rfq_configured_backends(&config)
+            .is_some_and(|backends| backends.contains(&BroadcasterBackend::Rfq)));
+        Ok(())
+    }
+
+    /// Exercise the writer's real token discovery, authenticated feed and serialized
+    /// RFQ partition without starting Redis or contacting any other provider.
+    #[tokio::test]
+    #[ignore = "live Base pricing stream, requires BEBOP_KEY"]
+    async fn live_base_bebop_publishes_books_without_credentials() -> anyhow::Result<()> {
+        use crate::broadcaster::state::BroadcasterSnapshotCache;
+
+        crate::config::install_tls_provider();
+        let mut config = shipped_base_bebop()?;
+        config.bebop_key = std::env::var("BEBOP_KEY")?.trim().to_owned();
+        anyhow::ensure!(!config.bebop_key.is_empty(), "BEBOP_KEY is blank");
+        config.token_refresh_timeout_ms = 10_000;
+        let chain = config.chain_profile.chain;
+        let mut providers = config.chain_profile.broadcaster_rfq_protocols();
+        providers.retain(|kind| *kind == ProtocolKind::Bebop);
+        anyhow::ensure!(providers.len() == 1, "Base must select direct Bebop once");
+        let tokens = Arc::new(TokenStore::local_only(
+            HashMap::new(),
+            chain,
+            Duration::from_millis(config.token_refresh_timeout_ms),
+        ));
+        let mut stream = build_rfq_stream(
+            rfq_provider_tokens(&config, tokens)?,
+            chain,
+            &providers,
+            rfq_config(&config),
+        )
+        .await?;
+        let cache = BroadcasterSnapshotCache::new(chain.id(), vec![BroadcasterBackend::Rfq]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        while let Some(update) = tokio::time::timeout_at(deadline, stream.next()).await? {
+            let update = update.map_err(|_| anyhow::anyhow!("Bebop feed failed"))?;
+            let message = cache.apply_update(&update).await?;
+            let wire = serde_json::to_string(&message)?;
+            anyhow::ensure!(!wire.contains(&config.bebop_key), "credential in broadcast");
+            let mut pairs = message
+                .partitions
+                .iter()
+                .filter(|partition| partition.backend == BroadcasterBackend::Rfq)
+                .flat_map(|partition| &partition.new_pairs);
+            if pairs.any(|pair| pair.component.protocol_system == "rfq:bebop") {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Bebop stream ended before publishing a Base book")
+    }
+
     #[tokio::test]
     async fn rfq_startup_does_not_wait_for_a_provider_token_list() -> anyhow::Result<()> {
         let endpoint = TokenEndpoint::spawn(TokenEndpointReply::Hang).await?;
