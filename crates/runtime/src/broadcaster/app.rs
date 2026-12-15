@@ -1009,16 +1009,19 @@ fn spawn_promotion_task(
     })
 }
 
-fn spawn_snapshot_artifact_refresh_task(
+pub(super) fn spawn_snapshot_artifact_refresh_task(
     services: Vec<BroadcasterServiceState>,
     interval: Duration,
 ) {
     tokio::spawn(async move {
-        let _ = BroadcasterServiceState::run_snapshot_export_preflight(&services).await;
+        let Some(raw) = services.first() else { return };
         let mut ticker = tokio::time::interval(interval);
-        ticker.tick().await;
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {},
+                _ = raw.wait_for_revert_refresh() => {},
+            }
             let _ = BroadcasterServiceState::run_snapshot_export_preflight(&services).await;
         }
     });

@@ -338,6 +338,9 @@ fn compact_raw_state_sync_message(
             deltas.component_tvl.remove(component_id);
             deltas.new_protocol_components.remove(component_id);
             deltas.deleted_protocol_components.remove(component_id);
+            // Untracking, like deletion, retires this component's entrypoints. The
+            // fold below retains params and traces referenced by any surviving owner.
+            deltas.dci_update.new_entrypoints.remove(component_id);
         }
     }
 
@@ -889,13 +892,14 @@ mod tests {
     }
 
     #[test]
-    fn raw_cache_prunes_deleted_component_entrypoints() -> Result<()> {
+    fn raw_cache_prunes_deleted_and_untracked_component_entrypoints() -> Result<()> {
         let surviving_component = "surviving";
         let surviving_entrypoint = "entrypoint-surviving";
         let mut states = HashMap::new();
         let mut changes = BlockAggregatedChanges::default();
         for (component, entrypoint) in [
             ("deleted", "entrypoint-deleted"),
+            ("untracked", "entrypoint-untracked"),
             (surviving_component, surviving_entrypoint),
         ] {
             states.insert(
@@ -924,6 +928,13 @@ mod tests {
             raw_component("deleted", "uniswap_v2", 2),
         );
         let surviving_entrypoints = changes.dci_update.new_entrypoints[surviving_component].clone();
+        // Entry point data may still be shared by a component that remains tracked.
+        changes
+            .dci_update
+            .new_entrypoints
+            .entry("untracked".into())
+            .or_default()
+            .extend(surviving_entrypoints.clone());
         let mut message = raw_protocol_message_with_changes(
             "uniswap_v2",
             2,
@@ -932,7 +943,10 @@ mod tests {
                 vm_storage: HashMap::new(),
             },
             Some(changes),
-            HashMap::new(),
+            HashMap::from([(
+                "untracked".to_string(),
+                raw_component("untracked", "uniswap_v2", 3),
+            )]),
         );
 
         compact_raw_state_sync_message(&mut message.message);
