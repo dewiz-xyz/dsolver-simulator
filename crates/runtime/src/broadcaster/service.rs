@@ -375,6 +375,41 @@ struct StartupCandidateCapture {
     recovery_work_ids: Vec<u64>,
 }
 
+// Only the raw service publishes chain updates. Its lifecycle gate orders revisions
+// with Redis appends, snapshot capture and installation. Notify stores one wake while
+// another export runs; the revision (not the wake) decides whether work is pending.
+#[derive(Debug, Default)]
+struct RevertRefresh {
+    revision: AtomicU64,
+    installed: AtomicU64,
+    wake: tokio::sync::Notify,
+}
+
+impl RevertRefresh {
+    fn pending(&self) -> bool {
+        self.revision.load(Ordering::Acquire) != self.installed.load(Ordering::Acquire)
+    }
+
+    fn observe_commit(&self, reverted: bool) {
+        if reverted {
+            self.revision.fetch_add(1, Ordering::AcqRel);
+        }
+        if self.pending() {
+            self.wake.notify_one();
+        }
+    }
+}
+
+fn reverts_block(update: &BroadcasterUpdateMessage) -> bool {
+    update.partitions.iter().any(|partition| {
+        partition.messages.iter().any(|m| m.message.header.revert)
+            || partition
+                .sync_statuses
+                .values()
+                .any(|s| s.block.as_ref().is_some_and(|b| b.revert))
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct BroadcasterServiceState {
     snapshot_max_payload_bytes: usize,
@@ -385,6 +420,7 @@ pub struct BroadcasterServiceState {
     snapshot_artifact: Arc<RwLock<Option<Arc<BroadcasterSnapshotArtifact>>>>,
     snapshot_boundary_retention: Arc<Mutex<Option<CachedSnapshotBoundaryRetention>>>,
     snapshot_refresh_active: Arc<AtomicBool>,
+    revert_refresh: Arc<RevertRefresh>,
     recovery_publication: Arc<Mutex<RecoveryPublicationState>>,
     recovery_workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
     recovery_monitors: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -444,6 +480,7 @@ impl BroadcasterServiceState {
             snapshot_artifact: Arc::new(RwLock::new(None)),
             snapshot_boundary_retention: Arc::new(Mutex::new(None)),
             snapshot_refresh_active: Arc::new(AtomicBool::new(false)),
+            revert_refresh: Arc::default(),
             recovery_publication: Arc::new(Mutex::new(RecoveryPublicationState::default())),
             recovery_workers: Arc::new(Mutex::new(Vec::new())),
             recovery_monitors: Arc::new(Mutex::new(Vec::new())),
@@ -1045,6 +1082,15 @@ impl BroadcasterServiceState {
         Ok(Some(boundary))
     }
 
+    pub(super) async fn wait_for_revert_refresh(&self) {
+        loop {
+            self.revert_refresh.wake.notified().await;
+            if self.revert_refresh.pending() {
+                return;
+            }
+        }
+    }
+
     pub(crate) async fn has_current_snapshot_artifact(&self) -> bool {
         let Some(artifact) = self.snapshot_artifact.read().await.clone() else {
             return false;
@@ -1145,8 +1191,10 @@ impl BroadcasterServiceState {
             self.cache.commit_staged_update(staged).await?;
             self.start_recovery_publication(source).await;
         } else if let Some(message) = staged.message().cloned() {
+            let reverted = reverts_block(&message);
             self.publish_staged_feed_update(staged, message, native_progress)
                 .await?;
+            self.revert_refresh.observe_commit(reverted);
         } else {
             self.cache.commit_staged_update(staged).await?;
         }
@@ -1479,6 +1527,9 @@ impl BroadcasterServiceState {
             else {
                 return;
             };
+            // A revert buffered during replacement cannot be snapshotted before the
+            // recovery is committed and drained. Wake the exporter again at that point.
+            self.revert_refresh.observe_commit(false);
             if let Some(native_block) = finish.complete_native_block {
                 self.upstream.record_native_progress(native_block).await;
             }
@@ -2065,7 +2116,7 @@ impl BroadcasterServiceState {
         let _refresh_guard = SnapshotRefreshGuard(Arc::clone(&services[0].snapshot_refresh_active));
         let started_at = Instant::now();
         let result = async {
-            let (chain_id, boundary, captured, recovery_work_ids) = {
+            let (chain_id, boundary, captured, recovery_work_ids, revision) = {
                 let _gate = services[0].lifecycle_gate.lock().await;
                 let mut recovery_work_ids = Vec::with_capacity(services.len());
                 for service in services {
@@ -2075,7 +2126,14 @@ impl BroadcasterServiceState {
                     }
                     recovery_work_ids.push(recovery.work_id);
                 }
-                let Some(raw_source) = services[0].cache.pin_snapshot_source().await else {
+                let raw = &services[0];
+                let revision = raw.revert_refresh.revision.load(Ordering::Acquire);
+                if raw.revert_refresh.pending()
+                    && !raw.cache.ready_after_revert(&raw.required_protocols).await
+                {
+                    return Ok(None);
+                }
+                let Some(raw_source) = raw.cache.pin_snapshot_source().await else {
                     return Ok(None);
                 };
                 let publisher = services[0].redis_publisher.status_snapshot().await;
@@ -2102,7 +2160,7 @@ impl BroadcasterServiceState {
                         service.snapshot_max_payload_bytes,
                     ));
                 }
-                (chain_id, boundary, captured, recovery_work_ids)
+                (chain_id, boundary, captured, recovery_work_ids, revision)
             };
 
             let (artifact, largest_payload_bytes) = tokio::task::spawn_blocking(move || {
@@ -2119,7 +2177,8 @@ impl BroadcasterServiceState {
             })
             .await
             .context("snapshot artifact worker failed")??;
-            install_snapshot_artifact_if_current(services, &artifact, &recovery_work_ids).await?;
+            install_snapshot_artifact_if_current(services, &artifact, &recovery_work_ids, revision)
+                .await?;
             Ok(Some((artifact, largest_payload_bytes)))
         }
         .await;
@@ -2745,8 +2804,14 @@ async fn install_snapshot_artifact_if_current(
     services: &[BroadcasterServiceState],
     artifact: &Arc<BroadcasterSnapshotArtifact>,
     captured_recovery_work_ids: &[u64],
+    captured_revision: u64,
 ) -> Result<()> {
     let _gate = services[0].lifecycle_gate.lock().await;
+    let refresh = &services[0].revert_refresh;
+    anyhow::ensure!(
+        refresh.revision.load(Ordering::Acquire) == captured_revision,
+        "snapshot artifact crossed a committed block revert"
+    );
     anyhow::ensure!(
         captured_recovery_work_ids.len() == services.len(),
         "snapshot artifact recovery fence count changed before publication"
@@ -2781,6 +2846,9 @@ async fn install_snapshot_artifact_if_current(
     for service in services {
         *service.snapshot_artifact.write().await = Some(Arc::clone(artifact));
     }
+    refresh
+        .installed
+        .store(captured_revision, Ordering::Release);
     Ok(())
 }
 
@@ -3471,6 +3539,143 @@ mod tests {
         Ok(())
     }
 
+    fn reverting_feed(sync_only: bool) -> FeedMessage<BlockHeader> {
+        let mut feed = raw_feed(10, 10, 9);
+        if sync_only {
+            feed.state_msgs.clear();
+            for status in feed.sync_states.values_mut() {
+                if let SynchronizerState::Ready(header) = status {
+                    header.revert = true;
+                }
+            }
+        } else {
+            for message in feed.state_msgs.values_mut() {
+                message.header.revert = true;
+            }
+        }
+        feed
+    }
+
+    #[tokio::test]
+    async fn post_revert_snapshot_waits_for_a_full_non_reverting_head() -> Result<()> {
+        for sync_only in [false, true] {
+            let (mut service, _) =
+                ready_feed_service_with_writer(ServiceFakeRedisWriter::default()).await?;
+            service
+                .required_protocols
+                .insert(BroadcasterBackend::Native, vec![ProtocolKind::UniswapV2]);
+            let services = std::slice::from_ref(&service);
+            let previous = service.snapshot_artifact.read().await.clone();
+            service
+                .apply_feed_message(&reverting_feed(sync_only))
+                .await?;
+            BroadcasterServiceState::run_snapshot_export_preflight(services).await?;
+            assert_eq!(
+                service
+                    .snapshot_artifact
+                    .read()
+                    .await
+                    .as_ref()
+                    .map(|a| &a.redis_replay_boundary),
+                previous.as_ref().map(|a| &a.redis_replay_boundary)
+            );
+            // Clearing a status flag alone does not replace pre-revert market state.
+            let mut status = raw_feed(11, 11, 10);
+            status.state_msgs.clear();
+            service.apply_feed_message(&status).await?;
+            BroadcasterServiceState::run_snapshot_export_preflight(services).await?;
+            assert!(service.revert_refresh.pending());
+            service
+                .apply_feed_message(&partial_raw_feed(11, 11, 10))
+                .await?;
+            BroadcasterServiceState::run_snapshot_export_preflight(services).await?;
+            assert_eq!(
+                service
+                    .snapshot_artifact
+                    .read()
+                    .await
+                    .as_ref()
+                    .map(|a| &a.redis_replay_boundary),
+                previous.as_ref().map(|a| &a.redis_replay_boundary)
+            );
+            service.apply_feed_message(&raw_feed(11, 11, 10)).await?;
+            BroadcasterServiceState::run_snapshot_export_preflight(services).await?;
+            assert_eq!(
+                service
+                    .snapshot_artifact
+                    .read()
+                    .await
+                    .as_ref()
+                    .map(|a| a.redis_replay_boundary.clone()),
+                service
+                    .redis_publisher
+                    .status_snapshot()
+                    .await
+                    .replay_boundary
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_revert_fences_a_captured_export_and_wakes_the_idle_exporter() -> Result<()> {
+        let (service, publisher) =
+            ready_feed_service_with_writer(ServiceFakeRedisWriter::default()).await?;
+        let old = service
+            .snapshot_artifact
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("missing initial artifact"))?;
+        let work = service.recovery_publication.lock().await.work_id;
+        // Let the immediate startup tick run first. The next scheduled tick is an hour away.
+        super::super::app::spawn_snapshot_artifact_refresh_task(
+            vec![service.clone()],
+            Duration::from_secs(3600),
+        );
+        timeout(Duration::from_secs(3), async {
+            while service
+                .snapshot_artifact
+                .read()
+                .await
+                .as_ref()
+                .is_none_or(|a| Arc::ptr_eq(&old, a))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        service.apply_feed_message(&reverting_feed(true)).await?;
+        service.apply_feed_message(&reverting_feed(false)).await?;
+        let rejected = super::install_snapshot_artifact_if_current(
+            std::slice::from_ref(&service),
+            &old,
+            &[work],
+            0,
+        )
+        .await;
+        assert!(rejected.is_err_and(|e| e.to_string().contains("committed block revert")));
+        service.apply_feed_message(&raw_feed(11, 11, 10)).await?;
+        let boundary = publisher
+            .status_snapshot()
+            .await
+            .replay_boundary
+            .ok_or_else(|| anyhow!("missing writer boundary"))?;
+        timeout(Duration::from_secs(3), async {
+            while service.revert_refresh.pending() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let session = service
+            .create_snapshot_session(Duration::from_secs(60))
+            .await?
+            .ok_or_else(|| anyhow!("missing post-revert session"))?;
+        assert_eq!(session.redis_replay_boundary, boundary);
+        assert_eq!(service.revert_refresh.installed.load(Ordering::Acquire), 2);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn snapshot_refresh_rejects_artifact_after_recovery_epoch_changes() -> Result<()> {
         let service = ready_service().await?;
@@ -3490,6 +3695,7 @@ mod tests {
             std::slice::from_ref(&service),
             &artifact,
             &[captured_work_id],
+            0,
         )
         .await
         else {
@@ -3534,6 +3740,7 @@ mod tests {
             &[primary.clone(), secondary.clone()],
             &artifact,
             &captured_work_ids,
+            0,
         )
         .await
         else {

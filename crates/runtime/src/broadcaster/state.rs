@@ -403,6 +403,9 @@ struct UpstreamReplacementState {
 
 #[derive(Debug, Clone, Default)]
 struct BroadcasterPartitionState {
+    // A sync-only revert can be followed by a status change with no market data.
+    // Keep that fence until this protocol actually supplies a complete state update.
+    awaiting_replacement_data: BTreeSet<String>,
     block_number: Option<u64>,
     sync_statuses: BTreeMap<String, BroadcasterProtocolSyncStatus>,
     messages: Vec<BroadcasterProtocolMessage>,
@@ -928,6 +931,31 @@ impl BroadcasterSnapshotCache {
         complete_partition_heads(&guard.partitions, required_protocols)
     }
 
+    // Called under the same lifecycle gate as the following snapshot pin. Do not
+    // re-bootstrap a consumer onto the revert itself or onto a partial successor.
+    pub(crate) async fn ready_after_revert(
+        &self,
+        required: &BTreeMap<BroadcasterBackend, Vec<ProtocolKind>>,
+    ) -> bool {
+        let guard = self.inner.read().await;
+        guard.replacement.is_none()
+            && complete_partition_heads(&guard.partitions, required)
+                .values()
+                .all(Option::is_some)
+            && guard.partitions.values().all(|p| {
+                p.awaiting_replacement_data.is_empty()
+                    && p.messages.iter().all(|m| {
+                        let h = &m.message.header;
+                        !h.revert && h.partial_block_index.is_none()
+                    })
+                    && p.sync_statuses.values().all(|s| {
+                        s.block
+                            .as_ref()
+                            .is_none_or(|b| !b.revert && b.partial_block_index.is_none())
+                    })
+            })
+    }
+
     pub async fn is_ready(&self) -> bool {
         let guard = self.inner.read().await;
         self.is_ready_locked(&guard)
@@ -1230,6 +1258,23 @@ fn apply_raw_update_message(
         partition_state.sync_statuses = partition.sync_statuses.clone();
         let growth =
             apply_raw_protocol_messages(&mut partition_state.messages, &partition.messages)?;
+        if !partition_state.awaiting_replacement_data.is_empty() {
+            for update in &partition.messages {
+                let header = &update.message.header;
+                if !header.revert && header.partial_block_index.is_none() {
+                    partition_state
+                        .awaiting_replacement_data
+                        .remove(&update.protocol);
+                }
+            }
+        }
+        for (protocol, status) in &partition.sync_statuses {
+            if status.block.as_ref().is_some_and(|b| b.revert) {
+                partition_state
+                    .awaiting_replacement_data
+                    .insert(protocol.clone());
+            }
+        }
         log_raw_residue_growth(&growth);
     }
     Ok(())
@@ -1242,6 +1287,7 @@ fn log_raw_residue_growth(growth: &[RawResidueGrowth]) {
             protocol = %growth.protocol,
             previous_count = growth.previous_count,
             current_count = growth.stats.residual_entries,
+            added_entries = growth.stats.residual_entries.saturating_sub(growth.previous_count),
             folded_state_updates = growth.stats.folded_state_updates,
             folded_component_balances = growth.stats.folded_component_balances,
             folded_component_tvl = growth.stats.folded_component_tvl,
@@ -1776,14 +1822,15 @@ fn split_protocol_message_for_snapshot(
         return Ok(fragments);
     }
 
-    let mut states = message
-        .message
-        .snapshots
-        .states
-        .iter()
-        .map(|(component_id, state)| (component_id.clone(), state.clone()))
-        .collect::<Vec<_>>();
-    states.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut states = ProtocolFragmentBuilder::new(ctx, message, sync_statuses, true);
+    states.append_entries(
+        "states",
+        &message.message.snapshots.states,
+        |fragment, id, state| {
+            fragment.message.snapshots.states.insert(id, state);
+        },
+    )?;
+    let mut fragments = states.finish();
     let mut vm_storage = message
         .message
         .snapshots
@@ -1792,46 +1839,7 @@ fn split_protocol_message_for_snapshot(
         .collect::<Vec<_>>();
     vm_storage.sort_by(|left, right| left.0.cmp(right.0));
 
-    let mut fragments = Vec::new();
-    let mut current = empty_protocol_fragment(message, false);
-    let mut current_has_payload = false;
-
-    for (component_id, state) in states {
-        let mut candidate = current.clone();
-        candidate
-            .message
-            .snapshots
-            .states
-            .insert(component_id.clone(), state.clone());
-        if ctx.raw_fragment_fits(candidate.clone(), sync_statuses, fragments.is_empty())? {
-            current = candidate;
-            current_has_payload = true;
-            continue;
-        }
-        ensure!(
-            current_has_payload,
-            "broadcaster snapshot state fragment for protocol {} exceeds {} bytes",
-            message.protocol,
-            ctx.max_payload_bytes
-        );
-        fragments.push(current);
-        current = empty_protocol_fragment(message, false);
-        current.message.snapshots.states.insert(component_id, state);
-        ensure!(
-            ctx.raw_fragment_fits(current.clone(), sync_statuses, fragments.is_empty(),)?,
-            "broadcaster snapshot state fragment for protocol {} exceeds {} bytes",
-            message.protocol,
-            ctx.max_payload_bytes
-        );
-        current_has_payload = true;
-    }
-
     for (address, account) in vm_storage {
-        if current_has_payload {
-            fragments.push(current);
-            current = empty_protocol_fragment(message, false);
-            current_has_payload = false;
-        }
         let account_fragments = split_vm_storage_account_for_snapshot(
             ctx,
             message,
@@ -1841,10 +1849,6 @@ fn split_protocol_message_for_snapshot(
             fragments.is_empty(),
         )?;
         fragments.extend(account_fragments);
-    }
-
-    if current_has_payload {
-        fragments.push(current);
     }
 
     let tail_fragments =
@@ -1867,7 +1871,7 @@ fn split_protocol_tail_for_snapshot(
     }
 
     let mut builder =
-        ProtocolTailFragmentBuilder::new(ctx, message, sync_statuses, include_sync_statuses);
+        ProtocolFragmentBuilder::new(ctx, message, sync_statuses, include_sync_statuses);
 
     if let Some(source) = message.message.deltas.as_ref() {
         builder.append_delta_entries("new_tokens", &source.new_tokens, |deltas, key, value| {
@@ -1945,25 +1949,17 @@ fn split_protocol_tail_for_snapshot(
         )?;
     }
 
-    let mut removed_components = message
-        .message
-        .removed_components
-        .iter()
-        .collect::<Vec<_>>();
-    removed_components.sort_by(|left, right| left.0.cmp(right.0));
-    for (component_id, component) in removed_components {
-        builder.append_named("removed_components", component_id, |fragment| {
-            fragment
-                .message
-                .removed_components
-                .insert(component_id.clone(), component.clone());
-        })?;
-    }
-
-    builder.finish()
+    builder.append_entries(
+        "removed_components",
+        &message.message.removed_components,
+        |fragment, key, component| {
+            fragment.message.removed_components.insert(key, component);
+        },
+    )?;
+    Ok(builder.finish())
 }
 
-struct ProtocolTailFragmentBuilder<'a> {
+struct ProtocolFragmentBuilder<'a> {
     ctx: &'a SnapshotChunkBuildContext<'a>,
     source_message: &'a BroadcasterProtocolMessage,
     sync_statuses: &'a BTreeMap<String, BroadcasterProtocolSyncStatus>,
@@ -1973,7 +1969,7 @@ struct ProtocolTailFragmentBuilder<'a> {
     include_sync_for_current: bool,
 }
 
-impl<'a> ProtocolTailFragmentBuilder<'a> {
+impl<'a> ProtocolFragmentBuilder<'a> {
     fn new(
         ctx: &'a SnapshotChunkBuildContext<'a>,
         source_message: &'a BroadcasterProtocolMessage,
@@ -2008,90 +2004,91 @@ impl<'a> ProtocolTailFragmentBuilder<'a> {
             .as_ref()
             .map(empty_block_changes_fragment)
             .ok_or_else(|| anyhow!("delta entry without source deltas"))?;
-        let mut entries = entries.iter().collect::<Vec<_>>();
-        entries.sort_by(|left, right| left.0.cmp(right.0));
-        for (key, value) in entries {
-            let key_label = format!("{key:?}");
-            self.append_named(kind, &key_label, |fragment| {
-                let deltas = fragment
-                    .message
-                    .deltas
-                    .get_or_insert_with(|| empty_deltas.clone());
-                insert(deltas, key.clone(), value.clone());
-            })?;
-        }
-        Ok(())
+        self.append_entries(kind, entries, |fragment, key, value| {
+            let deltas = fragment
+                .message
+                .deltas
+                .get_or_insert_with(|| empty_deltas.clone());
+            insert(deltas, key, value);
+        })
     }
 
-    fn append_named(
+    fn append_entries<K: Ord + Clone + std::fmt::Debug, V: Clone>(
         &mut self,
         kind: &str,
-        key: &str,
-        insert: impl Fn(&mut BroadcasterProtocolMessage),
+        entries: &HashMap<K, V>,
+        insert: impl Fn(&mut BroadcasterProtocolMessage, K, V),
     ) -> Result<()> {
+        let mut sorted = entries.iter().collect::<Vec<_>>();
+        sorted.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        self.append_range(kind, &sorted, &insert)
+    }
+
+    // Map keys are distinct. Adding more keys cannot shrink a serialized fragment.
+    // Probe the sorted range in one go and bisect only if it crosses a boundary.
+    // This preserves the greedy cut points without re-encoding every growing prefix.
+    fn append_range<K: Clone + std::fmt::Debug, V: Clone>(
+        &mut self,
+        kind: &str,
+        entries: &[(&K, &V)],
+        insert: &impl Fn(&mut BroadcasterProtocolMessage, K, V),
+    ) -> Result<()> {
+        let Some(&(key, value)) = entries.first() else {
+            return Ok(());
+        };
         let mut candidate = self.current.clone();
-        insert(&mut candidate);
-        if self.ctx.raw_fragment_fits(
+        for &(k, v) in entries {
+            insert(&mut candidate, k.clone(), v.clone());
+        }
+        let mut size = self.ctx.raw_fragment_size(
             candidate.clone(),
             self.sync_statuses,
             self.include_sync_for_current,
-        )? {
+        )?;
+        if size <= self.ctx.max_payload_bytes {
             self.current = candidate;
             self.current_has_payload = true;
             return Ok(());
         }
+        drop(candidate);
+        if entries.len() > 1 {
+            let (left, right) = entries.split_at(entries.len() / 2);
+            self.append_range(kind, left, insert)?;
+            return self.append_range(kind, right, insert);
+        }
 
+        // Only a single indivisible leaf may force a spill. Recheck it alone,
+        // retaining first-fragment sync metadata when there was no previous payload.
         if self.current_has_payload {
-            self.ensure_current_fits()?;
-            self.fragments.push(self.current.clone());
+            let mut next = empty_protocol_fragment(self.source_message, false);
+            next.message.deltas = self
+                .current
+                .message
+                .deltas
+                .as_ref()
+                .map(empty_block_changes_fragment);
+            self.fragments
+                .push(std::mem::replace(&mut self.current, next));
             self.include_sync_for_current = false;
+            insert(&mut self.current, key.clone(), value.clone());
+            size = self
+                .ctx
+                .raw_fragment_size(self.current.clone(), self.sync_statuses, false)?;
         }
-
-        self.current = empty_protocol_fragment(self.source_message, false);
-        if let Some(source) = self.source_message.message.deltas.as_ref() {
-            self.current.message.deltas = Some(empty_block_changes_fragment(source));
-        }
-        insert(&mut self.current);
-        self.current_has_payload = true;
-        if !self.ctx.raw_fragment_fits(
-            self.current.clone(),
-            self.sync_statuses,
-            self.include_sync_for_current,
-        )? {
-            let size = self.ctx.raw_fragment_size(
-                self.current.clone(),
-                self.sync_statuses,
-                self.include_sync_for_current,
-            )?;
-            return Err(anyhow!(
-                "broadcaster snapshot leaf for protocol {} kind {kind} key {key} is {size} bytes, above configured max {}",
-                self.source_message.protocol,
-                self.ctx.max_payload_bytes
-            ));
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<Vec<BroadcasterProtocolMessage>> {
-        if self.current_has_payload {
-            self.ensure_current_fits()?;
-            self.fragments.push(self.current);
-        }
-        Ok(self.fragments)
-    }
-
-    fn ensure_current_fits(&self) -> Result<()> {
         ensure!(
-            self.ctx.raw_fragment_fits(
-                self.current.clone(),
-                self.sync_statuses,
-                self.include_sync_for_current,
-            )?,
-            "broadcaster snapshot delta/removal fragment for protocol {} exceeds {} bytes",
+            size <= self.ctx.max_payload_bytes,
+            "broadcaster snapshot leaf for protocol {} kind {kind} key {key:?} is {size} bytes, above configured max {}",
             self.source_message.protocol,
             self.ctx.max_payload_bytes
         );
         Ok(())
+    }
+
+    fn finish(mut self) -> Vec<BroadcasterProtocolMessage> {
+        if self.current_has_payload {
+            self.fragments.push(self.current);
+        }
+        self.fragments
     }
 }
 
@@ -2116,6 +2113,82 @@ fn empty_block_changes_fragment(source: &BlockAggregatedChanges) -> BlockAggrega
     }
 }
 
+// Measure just the retained map values, including their JSON braces, once per export.
+// Convert the tail through the same Tycho DTOs as the envelope. Never clone the
+// snapshot states or VM storage for diagnostics, or use these sizes for admission.
+fn residual_field_sizes(
+    message: &BroadcasterProtocolMessage,
+) -> serde_json::Result<Vec<(&'static str, usize, usize)>> {
+    fn measure<K: serde::Serialize, V: serde::Serialize>(
+        fields: &mut Vec<(&'static str, usize, usize)>,
+        name: &'static str,
+        entries: &HashMap<K, V>,
+    ) -> serde_json::Result<()> {
+        if !entries.is_empty() {
+            fields.push((name, entries.len(), serde_json::to_vec(entries)?.len()));
+        }
+        Ok(())
+    }
+
+    let mut fields = Vec::new();
+    let tail = tycho_simulation::tycho_client::feed::dto::StateSyncMessage::from(
+        empty_protocol_fragment(message, true).message,
+    );
+    measure(&mut fields, "removed_components", &tail.removed_components)?;
+    if let Some(d) = tail.deltas {
+        measure(&mut fields, "new_tokens", &d.new_tokens)?;
+        measure(&mut fields, "account_updates", &d.account_updates)?;
+        measure(&mut fields, "state_updates", &d.state_updates)?;
+        measure(
+            &mut fields,
+            "new_protocol_components",
+            &d.new_protocol_components,
+        )?;
+        measure(
+            &mut fields,
+            "deleted_protocol_components",
+            &d.deleted_protocol_components,
+        )?;
+        measure(&mut fields, "component_balances", &d.component_balances)?;
+        measure(&mut fields, "account_balances", &d.account_balances)?;
+        measure(&mut fields, "component_tvl", &d.component_tvl)?;
+        measure(
+            &mut fields,
+            "dci.new_entrypoints",
+            &d.dci_update.new_entrypoints,
+        )?;
+        measure(
+            &mut fields,
+            "dci.new_entrypoint_params",
+            &d.dci_update.new_entrypoint_params,
+        )?;
+        measure(
+            &mut fields,
+            "dci.trace_results",
+            &d.dci_update.trace_results,
+        )?;
+    }
+    Ok(fields)
+}
+
+fn log_residual_fields(message: &BroadcasterProtocolMessage) {
+    match residual_field_sizes(message) {
+        Ok(fields) => {
+            for (field, entries, bytes) in fields {
+                info!(
+                    event = "broadcaster_snapshot_residual_field",
+                    protocol = %message.protocol,
+                    field, entries, bytes,
+                    "Snapshot residue by field"
+                );
+            }
+        }
+        Err(error) => {
+            warn!(%error, protocol = %message.protocol, "Could not measure snapshot residue")
+        }
+    }
+}
+
 fn log_protocol_snapshot_export(
     ctx: &SnapshotChunkBuildContext<'_>,
     message: &BroadcasterProtocolMessage,
@@ -2130,13 +2203,18 @@ fn log_protocol_snapshot_export(
             index == 0,
         )?);
     }
+    let residual_entry_count = raw_residue_entry_count(&message.message);
+    if residual_entry_count > 0 {
+        log_residual_fields(message);
+    }
     info!(
         event = "broadcaster_snapshot_protocol_export",
         protocol = %message.protocol,
         largest_fragment_bytes,
         fragment_count = fragments.len(),
         max_payload_bytes = ctx.max_payload_bytes,
-        residual_entry_count = raw_residue_entry_count(&message.message),
+        residual_entry_count,
+        state_count = message.message.snapshots.states.len(),
         "broadcaster_snapshot_protocol_export"
     );
     Ok(())
@@ -2325,6 +2403,11 @@ struct SnapshotChunkBuildContext<'a> {
     max_payload_bytes: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    static SIZE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl SnapshotChunkBuildContext<'_> {
     fn raw_fragment_fits(
         &self,
@@ -2342,6 +2425,8 @@ impl SnapshotChunkBuildContext<'_> {
         sync_statuses: &BTreeMap<String, BroadcasterProtocolSyncStatus>,
         include_sync_statuses: bool,
     ) -> Result<usize> {
+        #[cfg(test)]
+        SIZE_PROBES.with(|count| count.set(count.get() + 1));
         self.messages_size(
             WORST_CASE_SNAPSHOT_CHUNK_INDEX,
             vec![message],
@@ -2432,7 +2517,7 @@ impl SnapshotChunkBuildContext<'_> {
     }
 
     fn chunk_size(&self, chunk: BroadcasterSnapshotChunk) -> Result<usize> {
-        payload_size(self.stream_id, &BroadcasterPayload::SnapshotChunk(chunk))
+        payload_size(self.stream_id, BroadcasterPayload::SnapshotChunk(chunk))
     }
 }
 
@@ -2455,11 +2540,11 @@ fn ensure_payload_fits(
     Ok(())
 }
 
-fn payload_size(stream_id: &str, payload: &BroadcasterPayload) -> Result<usize> {
+fn payload_size(stream_id: &str, payload: BroadcasterPayload) -> Result<usize> {
     let envelope = simulator_core::broadcaster::BroadcasterEnvelope::new(
         stream_id.to_string(),
         u64::MAX,
-        payload.clone(),
+        payload,
     );
     Ok(serde_json::to_vec(&envelope)?.len())
 }
@@ -2625,7 +2710,7 @@ mod tests {
             .map(|chunk| {
                 super::payload_size(
                     &export.stream_id,
-                    &BroadcasterPayload::SnapshotChunk((*chunk).clone()),
+                    BroadcasterPayload::SnapshotChunk((*chunk).clone()),
                 )
             })
             .ok_or_else(|| anyhow!("expected snapshot chunk"))?
@@ -3116,7 +3201,7 @@ mod tests {
         let export_bytes = export
             .payloads
             .iter()
-            .map(|payload| super::payload_size(&export.stream_id, payload))
+            .map(|payload| super::payload_size(&export.stream_id, payload.clone()))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .sum::<usize>();
@@ -3194,6 +3279,145 @@ mod tests {
             DtoBytes::from([(510 % 255) as u8; 32])
         );
         Ok(())
+    }
+
+    #[test]
+    fn residual_sizes_match_wire_maps_and_ignore_the_snapshot() -> Result<()> {
+        let mut message = residual_tail_message(4, 32);
+        let deltas = message
+            .message
+            .deltas
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing deltas"))?;
+        let key = DtoBytes::from([0x21; 20]);
+        deltas.account_deltas.insert(
+            key.clone(),
+            account_update(key, ChangeType::Update, 2, None),
+        );
+        deltas.component_tvl.insert("test".into(), 23.5);
+        message
+            .message
+            .removed_components
+            .insert("old".to_owned(), raw_component("old", "uniswap_v2", 1));
+        let sizes = super::residual_field_sizes(&message)?;
+        assert_eq!(sizes.len(), 4);
+        let wire = serde_json::to_value(
+            tycho_simulation::tycho_client::feed::dto::StateSyncMessage::from(
+                message.message.clone(),
+            ),
+        )?;
+        let mut count = 0;
+        for (field, entries, bytes) in sizes {
+            let map = if field == "removed_components" {
+                &wire[field]
+            } else {
+                &wire["deltas"][field]
+            };
+            assert_eq!(bytes, serde_json::to_vec(map)?.len(), "{field}");
+            count += entries;
+        }
+        assert_eq!(count, super::raw_residue_entry_count(&message.message));
+        Ok(())
+    }
+
+    #[test]
+    fn large_state_and_delta_ranges_are_not_sized_per_entry() -> Result<()> {
+        use simulator_core::broadcaster::RawSnapshotReassembly;
+
+        let mut message = residual_tail_message(512, 48);
+        for i in 0..64 {
+            let id = format!("pool-{i:04}");
+            message
+                .message
+                .snapshots
+                .states
+                .insert(id.clone(), raw_component_with_state(&id, 1));
+        }
+        let sizing = snapshot_chunk_build_context(usize::MAX);
+        let statuses = BTreeMap::new();
+        let whole = sizing.raw_fragment_size(message.clone(), &statuses, false)?;
+        let ctx = snapshot_chunk_build_context(whole / 3);
+        super::SIZE_PROBES.with(|count| count.set(0));
+        let fragments = super::split_protocol_message_for_snapshot(&ctx, &message, &statuses)?;
+        let probes = super::SIZE_PROBES.with(std::cell::Cell::get);
+        eprintln!("snapshot sizing probes={probes}");
+        assert!(probes < 64, "expected bounded range probes, saw {probes}");
+        let mut reassembly = RawSnapshotReassembly::default();
+        for f in fragments {
+            assert!(ctx.raw_fragment_fits(f.clone(), &statuses, false)?);
+            reassembly.push(f)?;
+        }
+        assert_eq!(reassembly.take_messages(), vec![message]);
+        Ok(())
+    }
+
+    // Synthetic chain-1 data. Use the same fixture on both revisions. The timer covers the
+    // production exporter including its byte checks, excluding setup and independent reassembly.
+    fn measure_snapshot_export(entries: usize) -> Result<()> {
+        use simulator_core::broadcaster::{
+            RawSnapshotReassembly, BROADCASTER_SNAPSHOT_ENVELOPE_MAX_BYTES,
+        };
+
+        let mut message = residual_tail_message(entries, 295);
+        message.protocol = "uniswap_v4".to_owned();
+        for i in 0..1240 {
+            let id = format!("pool-{i:04}");
+            let mut state = raw_component_with_state(&id, 1);
+            state.component = raw_component(&id, "uniswap_v4", 1);
+            message.message.snapshots.states.insert(id, state);
+        }
+        let partition = super::BroadcasterPartitionState {
+            messages: vec![message.clone()],
+            block_number: Some(10),
+            ..Default::default()
+        };
+        let source = super::BroadcasterSnapshotSource {
+            stream_id: "chain-1-stream-3".to_owned(),
+            snapshot_id: "chain-1-snapshot-3".to_owned(),
+            partitions: BTreeMap::from([(BroadcasterBackend::Native, partition)]),
+        };
+        let cache = BroadcasterSnapshotCache::new(1, vec![BroadcasterBackend::Native]);
+        let limit = BROADCASTER_SNAPSHOT_ENVELOPE_MAX_BYTES;
+        let input_bytes = serde_json::to_vec(&message)?.len();
+        eprintln!("snapshot input entries={entries} bytes={input_bytes}");
+        let start = std::time::Instant::now();
+        let export = cache.export_snapshot_source(source, limit)?;
+        let elapsed = start.elapsed();
+        assert_payloads_at_most(&export, limit)?;
+        let chunks = snapshot_chunks(&export);
+        let mut reassembly = RawSnapshotReassembly::default();
+        for fragment in chunks
+            .iter()
+            .flat_map(|c| &c.partitions)
+            .flat_map(|p| &p.messages)
+        {
+            reassembly.push(fragment.clone())?;
+        }
+        anyhow::ensure!(
+            reassembly.take_messages() == vec![message],
+            "reassembled state differs"
+        );
+        eprintln!(
+            "snapshot export entries={entries} chunks={} elapsed_us={}",
+            chunks.len(),
+            elapsed.as_micros()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "release benchmark of the Ethereum snapshot split threshold"]
+    fn snapshot_export_threshold_benchmark() -> Result<()> {
+        for entries in [6_917, 7_884, 13_955] {
+            measure_snapshot_export(entries)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "release benchmark at twice the incident residual count"]
+    fn snapshot_export_growth_benchmark() -> Result<()> {
+        measure_snapshot_export(27_910)
     }
 
     #[test]
