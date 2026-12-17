@@ -38,16 +38,17 @@ pub async fn build_broadcaster_raw_stream(
         > + Unpin
         + Send,
 )> {
-    let (mut builder, tvl_filter) = raw_base_builder(
-        tycho_url,
-        api_key,
-        tvl_add_threshold,
-        tvl_keep_threshold,
-        chain,
-    );
-
+    let mut builder = raw_base_builder(tycho_url, api_key, chain);
     for protocol in protocols.native.iter().chain(protocols.vm.iter()) {
-        builder = builder.exchange(protocol.as_str(), tvl_filter.clone());
+        let (keep, add) = pool_thresholds(chain, *protocol, tvl_keep_threshold, tvl_add_threshold);
+        info!(
+            protocol = protocol.as_str(),
+            keep, add, "Using pool TVL thresholds"
+        );
+        builder = builder.exchange(
+            protocol.as_str(),
+            ComponentFilter::with_tvl_range(keep, add),
+        );
     }
 
     let (lifecycle_task, rx) = builder.build().await?;
@@ -121,22 +122,19 @@ pub struct BroadcasterProtocols {
 
 pub use super::rfq_stream::build_rfq_stream;
 
-fn raw_base_builder(
-    tycho_url: &str,
-    api_key: &str,
-    tvl_add_threshold: f64,
-    tvl_keep_threshold: f64,
-    chain: Chain,
-) -> (TychoStreamBuilder, ComponentFilter) {
-    let add_tvl = tvl_add_threshold;
-    let keep_tvl = tvl_keep_threshold.min(add_tvl);
-    info!(
-        "Using TVL thresholds: remove/keep={} add={}",
-        keep_tvl, add_tvl
-    );
-    let tvl_filter = ComponentFilter::with_tvl_range(keep_tvl, add_tvl);
+// Ethereum Aero Basic pools are below the normal entry threshold. Use the
+// lowest supported Tycho query floor for this venue and preserve the keep ratio.
+fn pool_thresholds(chain: Chain, protocol: ProtocolKind, keep: f64, add: f64) -> (f64, f64) {
+    const AERO_BASIC_ETH: f64 = 0.1;
+    let keep = keep.min(add);
+    if chain == Chain::Ethereum && protocol == ProtocolKind::AeroBasic && add > AERO_BASIC_ETH {
+        return (keep / add * AERO_BASIC_ETH, AERO_BASIC_ETH);
+    }
+    (keep, add)
+}
 
-    let builder = TychoStreamBuilder::new(tycho_url, chain)
+fn raw_base_builder(tycho_url: &str, api_key: &str, chain: Chain) -> TychoStreamBuilder {
+    TychoStreamBuilder::new(tycho_url, chain)
         .timeout(15)
         .websockets_retry_config(&RetryConfiguration::constant(
             u64::MAX,
@@ -146,9 +144,7 @@ fn raw_base_builder(
             u64::MAX,
             Duration::from_secs(2),
         ))
-        .auth_key(Some(api_key.to_string()));
-
-    (builder, tvl_filter)
+        .auth_key(Some(api_key.to_string()))
 }
 
 #[cfg(test)]
@@ -183,6 +179,25 @@ mod tests {
             resolved.chain_profile.broadcaster_native_protocols(),
             resolved.chain_profile.broadcaster_vm_protocols(),
         )
+    }
+
+    #[test]
+    fn ethereum_aero_basic_uses_its_own_entry_floor_and_the_same_keep_ratio() {
+        use super::pool_thresholds;
+        let (keep, add) = pool_thresholds(Chain::Ethereum, ProtocolKind::AeroBasic, 2.0, 10.0);
+        assert!((add - 0.1).abs() < f64::EPSILON);
+        assert!((keep - 0.02).abs() < f64::EPSILON);
+        for (chain, kind) in [
+            (Chain::Base, ProtocolKind::AeroBasic),
+            (Chain::Ethereum, ProtocolKind::AeroCl),
+            (Chain::Ethereum, ProtocolKind::UniswapV2),
+        ] {
+            assert_eq!(pool_thresholds(chain, kind, 2.0, 10.0), (2.0, 10.0));
+        }
+        assert_eq!(
+            pool_thresholds(Chain::Ethereum, ProtocolKind::AeroBasic, 0.02, 0.1),
+            (0.02, 0.1)
+        );
     }
 
     #[test]

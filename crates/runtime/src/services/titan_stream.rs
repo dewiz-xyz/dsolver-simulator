@@ -88,7 +88,7 @@ mod tests {
     }
 
     #[test]
-    fn named_venues_exclude_direct_metric_and_use_current_fermi_router() {
+    fn named_venues_include_metric_and_use_current_fermi_router() {
         let configs = venue_configs(Chain::Ethereum, &protocols()).unwrap();
         let names: HashSet<_> = configs
             .iter()
@@ -104,7 +104,8 @@ mod tests {
                 "tempest",
                 "goliath",
                 "stelaxis",
-                "elzorro"
+                "elzorro",
+                "metric"
             ])
         );
         assert_eq!(
@@ -121,6 +122,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "reads Titan's public Ethereum WebSocket; requires network access and active books"]
     async fn live_ethereum_titan_broadcast() -> Result<()> {
+        verify_live_venues(protocols()).await
+    }
+
+    #[tokio::test]
+    #[ignore = "reads Metric from Titan's public Ethereum WebSocket"]
+    async fn live_ethereum_metric_broadcast() -> Result<()> {
+        verify_live_venues(vec![ProtocolKind::TitanMetric]).await
+    }
+
+    async fn verify_live_venues(protocols: Vec<ProtocolKind>) -> Result<()> {
         let tokens: HashMap<_, _> = [
             ("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "WETH", 18),
             ("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "USDC", 6),
@@ -141,7 +152,6 @@ mod tests {
             (token.address.clone(), token)
         })
         .collect();
-        let protocols = protocols();
         let mut stream = build_titan_stream(Chain::Ethereum, &protocols, tokens)?;
         let cache = BroadcasterSnapshotCache::new(1, vec![BroadcasterBackend::PropAmm]);
         let mut seen = HashSet::new();
