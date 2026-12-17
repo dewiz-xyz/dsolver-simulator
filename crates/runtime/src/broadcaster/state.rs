@@ -329,7 +329,6 @@ impl BroadcasterUpstreamState {
         true
     }
 
-    #[cfg(test)]
     pub(crate) async fn last_native_block(&self) -> Option<u64> {
         self.inner.read().await.last_native_block
     }

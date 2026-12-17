@@ -558,6 +558,17 @@ impl BroadcasterServiceState {
         }
     }
 
+    /// Only a live writer can be stalled. During replacement, progress is
+    /// deliberately buffered until the new state has been published and drained.
+    pub(crate) async fn live_native_progress(&self) -> Option<u64> {
+        if self.publisher_mode().await != BroadcasterRedisPublisherMode::Active
+            || self.recovery_is_active().await
+        {
+            return None;
+        }
+        self.upstream.last_native_block().await
+    }
+
     pub(crate) async fn recovery_head_agreements(
         &self,
         observation: &ChainHeadSnapshot,

@@ -275,8 +275,12 @@ The per-chain manifest keeps the clocks separate:
 
 The bootstrap deadline starts immediately before constructing the raw Tycho feed. It does not cover
 preceding application initialization such as token loading or Redis setup. An established feed keeps
-its existing Tycho stream during the separate 60-second recovery window; there is no second
-client. Matching heads end the recovery incident. An expired recovery window with fresh divergence
+its existing Tycho stream for up to 60 seconds. Matching heads end the recovery incident.
+On Base only, an active writer with no complete native progress for 30 seconds can exit earlier
+when a fresh, advancing RPC head stays ahead throughout the mismatch. This timer resets on native
+progress or RPC uncertainty. Passive warmup and replacement publishing are exempt. The longest
+self-recovery observed on Base over the seven days ending December 17, 2026 was 19 seconds.
+Both deadlines use the same shutdown path. An expired recovery window with fresh divergence
 evidence, a bootstrap timeout, or a terminal feed failure follows the existing bounded process shutdown. `/deployment-ready`
 remains separate from serving readiness so ordinary recovery does not revoke deployment admission.
 

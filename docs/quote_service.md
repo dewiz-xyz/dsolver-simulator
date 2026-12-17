@@ -127,8 +127,9 @@ duration, and keeps increasing after failures or expiry. It comes from the same 
 The observation age limit is 5 seconds on Base and 15 seconds on Ethereum. It bounds how long the
 last successful observation may justify serving during RPC uncertainty. A fresh observation that
 disagrees with an applied block number or hash closes that backend's readiness immediately. The
-broadcaster's separate 60-second recovery window keeps the existing Tycho stream alive to catch up;
-it does not permit serving stale state. RPC uncertainty alone does not trigger a restart.
+broadcaster keeps the existing Tycho stream alive for up to 60 seconds to catch up. An active Base
+writer can exit after 30 seconds without complete native progress if a fresh RPC head stays ahead
+and advances. Serving remains closed during divergence. RPC uncertainty alone never triggers a restart.
 
 RFQ readiness:
 
