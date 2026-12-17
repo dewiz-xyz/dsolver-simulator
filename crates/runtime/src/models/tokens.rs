@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,7 +8,7 @@ use simulator_core::broadcaster::{BroadcasterTokenLookupRequest, BroadcasterToke
 use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 use tracing::{debug, info, warn};
 use tycho_simulation::tycho_common::{
-    dto::{TokensRequestBody, TokensRequestResponse},
+    dto::{PaginationParams, TokensRequestBody, TokensRequestResponse},
     models::{token::Token, Chain},
     Bytes,
 };
@@ -19,6 +19,7 @@ use crate::models::broadcaster_urls::derive_broadcaster_http_url;
 /// paths can be broadcaster-backed while the broadcaster remains the Tycho authority.
 type InflightRx = watch::Receiver<Option<Result<Option<Token>, TokenStoreError>>>;
 type InflightMap = HashMap<Bytes, InflightRx>;
+const POOL_TOKEN_BATCH_SIZE: usize = 500;
 const NATIVE_TOKEN_ADDRESS_BYTES: [u8; 20] = [0u8; 20];
 
 fn native_token_address() -> Bytes {
@@ -138,6 +139,87 @@ impl TokenStore {
         for token in tokens {
             guard.entry(token.address.clone()).or_insert(token);
         }
+    }
+
+    /// Original Dewiz code. Resolve Ethereum pool tokens outside the startup
+    /// catalog without committing them until the feed update has been accepted.
+    pub(crate) async fn pool_tokens(&self, addresses: BTreeSet<Bytes>) -> BTreeMap<Bytes, Token> {
+        let mut resolved = BTreeMap::new();
+        let mut missing = Vec::new();
+        {
+            let known = self.tokens.read().await;
+            for address in addresses {
+                if self.initial_tokens.contains_key(&address) {
+                    continue;
+                }
+                if let Some(token) = known.get(&address) {
+                    // An existing subscriber may predate a single-token HTTP lookup.
+                    resolved.insert(address, token.clone());
+                } else {
+                    missing.push(address);
+                }
+            }
+        }
+        if !matches!(self.fetch_source, TokenFetchSource::Tycho { .. }) {
+            return resolved;
+        }
+        // Stay within the uncompressed Tycho page limit. One request covers
+        // ordinary bootstraps, and blocks without additions do no HTTP work.
+        for batch in missing.chunks(POOL_TOKEN_BATCH_SIZE) {
+            let result = self.fetch_pool_tokens(batch).await;
+            match result {
+                Ok(tokens) => {
+                    let count = tokens.len();
+                    resolved.extend(tokens);
+                    if count < batch.len() {
+                        warn!(
+                            requested = batch.len(),
+                            resolved = count,
+                            "Incomplete pool token metadata"
+                        );
+                    }
+                }
+                Err(error) => {
+                    // A metadata outage must not stall the feed for known pools.
+                    warn!(%error, requested = batch.len(), "Pool token lookup failed");
+                }
+            }
+        }
+        resolved
+    }
+
+    async fn fetch_pool_tokens(
+        &self,
+        batch: &[Bytes],
+    ) -> Result<BTreeMap<Bytes, Token>, TokenStoreError> {
+        let Some(first) = batch.first() else {
+            return Ok(BTreeMap::new());
+        };
+        let body = TokensRequestBody {
+            token_addresses: Some(batch.to_vec()),
+            chain: self.chain.into(),
+            min_quality: Some(0),
+            traded_n_days_ago: None,
+            pagination: PaginationParams::new(0, POOL_TOKEN_BATCH_SIZE as i64),
+        };
+        let response = self
+            .send_tycho_fetch_request(first, &body, Instant::now())
+            .await?
+            .error_for_status()
+            .map_err(|error| TokenStoreError::RequestFailed(error.to_string()))?;
+        let response = response
+            .json::<TokensRequestResponse>()
+            .await
+            .map_err(|error| TokenStoreError::RequestFailed(error.to_string()))?;
+        let mut resolved = BTreeMap::new();
+        for entry in response.tokens {
+            if entry.chain != body.chain || batch.binary_search(&entry.address).is_err() {
+                continue;
+            }
+            let token = Token::from(entry);
+            resolved.insert(token.address.clone(), token);
+        }
+        Ok(resolved)
     }
 
     async fn fetch_token(&self, address: &Bytes) -> Result<Option<Token>, TokenStoreError> {
@@ -500,6 +582,87 @@ mod tests {
 
     fn test_token(address: &Bytes) -> Token {
         Token::new(address, "LOOKUP", 18, 0, &[], Chain::Ethereum, 100)
+    }
+
+    async fn read_pool_request(socket: &mut tokio::net::TcpStream) -> Result<Vec<u8>> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut reader = BufReader::new(socket);
+        let mut length = None;
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        assert!(line.starts_with("POST /v1/tokens "));
+        loop {
+            line.clear();
+            anyhow::ensure!(reader.read_line(&mut line).await? != 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = Some(value.trim().parse::<usize>()?);
+            }
+        }
+        let mut body = vec![0; length.ok_or_else(|| anyhow::anyhow!("missing body length"))?];
+        reader.read_exact(&mut body).await?;
+        Ok(body)
+    }
+
+    #[tokio::test]
+    async fn pool_lookup_batches_only_misses_without_recency_and_preserves_quality() -> Result<()> {
+        use tycho_simulation::tycho_common::dto::ResponseToken;
+
+        let existing = test_token(&test_address());
+        let mut taxed = test_token(&Bytes::from([0x22; 20]));
+        taxed.quality = 50;
+        taxed.tax = 30;
+        let mut wrong_chain = test_token(&Bytes::from([0x33; 20]));
+        wrong_chain.chain = Chain::Base;
+        let unrelated = test_token(&Bytes::from([0x44; 20]));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let store = TokenStore::new(
+            HashMap::from([(existing.address.clone(), existing.clone())]),
+            format!("http://{}", listener.local_addr()?),
+            "test".into(),
+            Chain::Ethereum,
+            Duration::from_secs(3),
+        );
+        let requested = BTreeSet::from([
+            existing.address,
+            taxed.address.clone(),
+            wrong_chain.address.clone(),
+        ]);
+        let response = serde_json::json!({
+            "tokens": [ResponseToken::from(taxed.clone()), ResponseToken::from(wrong_chain.clone()), ResponseToken::from(unrelated)],
+            "pagination": {"page": 0, "page_size": 500, "total": 3}
+        }).to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let body = read_pool_request(&mut socket).await?;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            );
+            socket.write_all(reply.as_bytes()).await?;
+            Ok::<_, anyhow::Error>(serde_json::from_slice::<TokensRequestBody>(&body)?)
+        });
+        let result = store.pool_tokens(requested).await;
+        let request = tokio::time::timeout(Duration::from_secs(5), server).await???;
+        assert_eq!(
+            request.token_addresses,
+            Some(vec![taxed.address.clone(), wrong_chain.address])
+        );
+        assert_eq!(request.traded_n_days_ago, None);
+        assert_eq!(request.min_quality, Some(0));
+        assert_eq!(request.chain, Chain::Ethereum.into());
+        assert_eq!(result.len(), 1);
+        let actual = result
+            .get(&taxed.address)
+            .ok_or_else(|| anyhow::anyhow!("missing token"))?;
+        assert_eq!((actual.tax, actual.quality), (30, 50));
+        assert!(
+            store.get(&taxed.address).await.is_none(),
+            "lookup is staged only"
+        );
+        Ok(())
     }
 
     async fn spawn_hanging_token_server(
