@@ -11,11 +11,12 @@ use tracing::{debug, error, info, warn};
 use tycho_simulation::{
     protocol::models::Update as TychoUpdate,
     tycho_client::feed::{BlockHeader, FeedMessage, HeaderLike, SynchronizerState},
+    tycho_common::models::Chain,
 };
 
 use crate::broadcaster::redis_publisher::current_time_ms;
 use crate::broadcaster::service::BroadcasterServiceState;
-use crate::chain_head::ChainHeadAgreement;
+use crate::chain_head::{ChainHeadAgreement, ChainHeadSnapshot};
 use crate::config::MemoryConfig;
 use crate::memory::{maybe_log_memory_snapshot, maybe_purge_allocator};
 use crate::models::stream_health::StreamHealth;
@@ -826,6 +827,7 @@ async fn monitor_broadcaster_recovery(
     let mut checks = interval(Duration::from_millis(100));
     checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut mismatches = BroadcasterHeadMismatches::default();
+    let mut stall = None;
     loop {
         checks.tick().await;
         let Some(observation) = service.chain_head_snapshot() else {
@@ -839,6 +841,84 @@ async fn monitor_broadcaster_recovery(
         ) {
             return exit;
         }
+        if service.chain_id() == Chain::Base.id() {
+            if let Some(exit) = BaseNativeStall::observe(
+                &mut stall,
+                service,
+                &observation,
+                agreements.get(&BroadcasterBackend::Native).copied(),
+            )
+            .await
+            {
+                return exit;
+            }
+        }
+    }
+}
+
+/// Keep the normal mismatch window for a writer making progress. Only
+/// accelerate a frozen live Base writer when an independent RPC moves on.
+struct BaseNativeStall {
+    since: Instant,
+    native_block: u64,
+    first_observed: u64,
+}
+
+impl BaseNativeStall {
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    async fn observe(
+        stall: &mut Option<Self>,
+        service: &BroadcasterServiceState,
+        observation: &ChainHeadSnapshot,
+        agreement: Option<ChainHeadAgreement>,
+    ) -> Option<StreamExit> {
+        let Some(
+            reason @ (ChainHeadAgreement::ObserverAhead
+            | ChainHeadAgreement::AppliedStateIncomplete),
+        ) = agreement
+        else {
+            *stall = None;
+            return None;
+        };
+        let native = service.live_native_progress().await;
+        let observed = observation.observed_head.as_ref().map(|head| head.number);
+        let Some((native_block, tip)) = native.zip(observed).filter(|(block, tip)| {
+            tip > block
+                && observation.is_observation_available()
+                && observation.rpc_outage_age.is_none()
+        }) else {
+            *stall = None;
+            return None;
+        };
+        let now = Instant::now();
+        if stall.as_ref().is_some_and(|window| {
+            native_block != window.native_block || tip < window.first_observed
+        }) {
+            *stall = None;
+        }
+        let window = stall.get_or_insert(Self {
+            since: now,
+            native_block,
+            first_observed: tip,
+        });
+        let elapsed = now.duration_since(window.since);
+        if elapsed < Self::LIMIT || tip == window.first_observed {
+            return None;
+        }
+        error!(
+            event = "tycho_head_mismatch_expired",
+            backend = "native",
+            reason = reason.as_str(),
+            native_progress_block = native_block,
+            observed_number = tip,
+            duration_ms = elapsed.as_millis() as u64,
+            "Base writer stalled while the observed chain advanced"
+        );
+        Some(stream_exit(
+            StreamRestartReason::HeadMismatchTimeout,
+            Some(format!("native {} with no Base progress at block {native_block} while RPC advanced to {tip}", reason.as_str())),
+        ))
     }
 }
 
@@ -1006,8 +1086,9 @@ mod tests {
     use super::{
         classify_stream_error, handle_broadcaster_update, monitor_broadcaster_recovery,
         process_broadcaster_raw_stream, process_broadcaster_stream,
-        run_broadcaster_raw_stream_once, BroadcasterHeadMismatches, BroadcasterRecoveryConfig,
-        BroadcasterStreamControls, StreamMessage, StreamRestartReason, StreamSupervisorConfig,
+        run_broadcaster_raw_stream_once, BaseNativeStall, BroadcasterHeadMismatches,
+        BroadcasterRecoveryConfig, BroadcasterStreamControls, StreamMessage, StreamRestartReason,
+        StreamSupervisorConfig,
     };
     use crate::broadcaster::redis_publisher::{
         BroadcasterRedisPublisher, BroadcasterRedisPublisherConfig, RedisAppendCommand,
@@ -1170,7 +1251,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn passive_bootstrap_waits_for_snapshot_before_monitoring_published_heads(
     ) -> anyhow::Result<()> {
-        let (service, observer, publisher) = passive_recovery_service().await?;
+        let (service, observer, publisher) = passive_recovery_service(8453).await?;
         let monitor =
             monitor_broadcaster_recovery(&service, test_recovery_config(), Instant::now());
         tokio::pin!(monitor);
@@ -1215,9 +1296,175 @@ mod tests {
         Ok(())
     }
 
+    fn observe_native_block(observer: &ChainHeadObserver, number: u64) {
+        observer.observe_for_test(BlockIdentity {
+            number,
+            hash: native_feed(number).state_msgs["uniswap_v2"]
+                .header
+                .hash
+                .clone(),
+        });
+    }
+
+    async fn active_native_writer(
+        chain_id: u64,
+    ) -> anyhow::Result<(BroadcasterServiceState, ChainHeadObserver)> {
+        let (service, observer, _) = passive_recovery_service(chain_id).await?;
+        let boundary = BroadcasterServiceState::promote_when_ready(
+            std::slice::from_ref(&service),
+            "test_base_stall",
+        )
+        .await?;
+        assert!(boundary.is_some());
+        service.apply_feed_message(&native_feed(11)).await?;
+        observe_native_block(&observer, 12);
+        Ok((service, observer))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn base_native_stall_exits_early_only_with_advancing_rpc() -> anyhow::Result<()> {
+        let (service, observer) = active_native_writer(8453).await?;
+        let start = Instant::now();
+        let monitor = monitor_broadcaster_recovery(&service, test_recovery_config(), start);
+        tokio::pin!(monitor);
+        // Dec 17, 13:38:54 UTC. Last complete block 71621792 is mapped to
+        // fixture block 11. Replay the sampled RPC heights relative to it.
+        for (delay_ms, ahead) in [(10_700, 53), (15_001, 128)] {
+            assert!(timeout(Duration::from_millis(delay_ms), &mut monitor)
+                .await
+                .is_err());
+            observe_native_block(&observer, 11 + ahead);
+        }
+        let exit = timeout(Duration::from_secs(35), monitor).await?;
+        assert_eq!(exit.reason, StreamRestartReason::HeadMismatchTimeout);
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn base_native_stall_preserves_brief_recoveries() -> anyhow::Result<()> {
+        let (service, observer) = active_native_writer(8453).await?;
+        let monitor =
+            monitor_broadcaster_recovery(&service, test_recovery_config(), Instant::now());
+        tokio::pin!(monitor);
+        // Durations of the three self-healing incidents on Dec 16-17.
+        for (block, duration_ms) in [(12, 13_000), (13, 16_599), (14, 18_999)] {
+            observe_native_block(&observer, block);
+            assert!(timeout(Duration::from_millis(duration_ms), &mut monitor)
+                .await
+                .is_err());
+            service.apply_feed_message(&native_feed(block)).await?;
+            assert!(timeout(Duration::from_secs(1), &mut monitor).await.is_err());
+        }
+        assert!(timeout(Duration::from_secs(61), &mut monitor)
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn base_native_stall_keeps_full_deadline_during_catchup() -> anyhow::Result<()> {
+        let (service, observer) = active_native_writer(8453).await?;
+        let start = Instant::now();
+        let monitor = monitor_broadcaster_recovery(&service, test_recovery_config(), start);
+        tokio::pin!(monitor);
+        for block in [12, 13] {
+            assert!(timeout(Duration::from_secs(20), &mut monitor)
+                .await
+                .is_err());
+            observe_native_block(&observer, block + 10);
+            service.apply_feed_message(&native_feed(block)).await?;
+        }
+        observe_native_block(&observer, 25);
+        let exit = timeout(Duration::from_secs(21), monitor).await?;
+        assert_eq!(exit.reason, StreamRestartReason::HeadMismatchTimeout);
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn base_native_stall_resets_on_rpc_outage_and_ignores_static_tip() -> anyhow::Result<()> {
+        let (service, observer) = active_native_writer(8453).await?;
+        let start = Instant::now();
+        let monitor = monitor_broadcaster_recovery(&service, test_recovery_config(), start);
+        tokio::pin!(monitor);
+        assert!(timeout(Duration::from_secs(15), &mut monitor)
+            .await
+            .is_err());
+        observer.fail_for_test();
+        assert!(timeout(Duration::from_secs(1), &mut monitor).await.is_err());
+        observe_native_block(&observer, 20);
+        // If the first 15 seconds counted, the changed tip would end this
+        // window early. A static tip after reset is insufficient by itself.
+        let exit = timeout(Duration::from_secs(45), monitor).await?;
+        assert_eq!(exit.reason, StreamRestartReason::HeadMismatchTimeout);
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn base_native_stall_does_not_shorten_ethereum_recovery() -> anyhow::Result<()> {
+        let (service, observer) = active_native_writer(1).await?;
+        let start = Instant::now();
+        let monitor = monitor_broadcaster_recovery(&service, test_recovery_config(), start);
+        tokio::pin!(monitor);
+        assert!(timeout(Duration::from_secs(22), &mut monitor)
+            .await
+            .is_err());
+        observe_native_block(&observer, 14);
+        let exit = timeout(Duration::from_secs(40), monitor).await?;
+        assert_eq!(exit.reason, StreamRestartReason::HeadMismatchTimeout);
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn base_native_stall_survives_incomplete_ticks_but_resets_on_uncertainty(
+    ) -> anyhow::Result<()> {
+        let (service, observer) = active_native_writer(8453).await?;
+        let mut window = None;
+        let ahead = Some(ChainHeadAgreement::ObserverAhead);
+        let incomplete = Some(ChainHeadAgreement::AppliedStateIncomplete);
+        for reset in [
+            ChainHeadAgreement::ObserverBehind,
+            ChainHeadAgreement::ObservationUnavailable,
+            ChainHeadAgreement::HashMismatch,
+            ChainHeadAgreement::Matches,
+        ] {
+            assert!(
+                BaseNativeStall::observe(&mut window, &service, &observer.snapshot(), ahead)
+                    .await
+                    .is_none()
+            );
+            assert!(window.is_some());
+            assert!(BaseNativeStall::observe(
+                &mut window,
+                &service,
+                &observer.snapshot(),
+                Some(reset)
+            )
+            .await
+            .is_none());
+            assert!(window.is_none());
+        }
+        assert!(
+            BaseNativeStall::observe(&mut window, &service, &observer.snapshot(), ahead)
+                .await
+                .is_none()
+        );
+        tokio::time::advance(Duration::from_secs(30)).await;
+        observe_native_block(&observer, 139);
+        assert!(
+            BaseNativeStall::observe(&mut window, &service, &observer.snapshot(), incomplete)
+                .await
+                .is_some()
+        );
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn passive_bootstrap_still_times_out_on_local_head_mismatch() -> anyhow::Result<()> {
-        let (service, observer, _publisher) = passive_recovery_service().await?;
+        let (service, observer, _publisher) = passive_recovery_service(8453).await?;
         observer.observe_for_test(BlockIdentity {
             number: 11,
             hash: native_feed(11).state_msgs["uniswap_v2"].header.hash.clone(),
@@ -1235,7 +1482,9 @@ mod tests {
         Ok(())
     }
 
-    async fn passive_recovery_service() -> anyhow::Result<(
+    async fn passive_recovery_service(
+        chain_id: u64,
+    ) -> anyhow::Result<(
         BroadcasterServiceState,
         ChainHeadObserver,
         Arc<BroadcasterRedisPublisher>,
@@ -1247,7 +1496,7 @@ mod tests {
         });
         let publisher = Arc::new(
             BroadcasterRedisPublisher::new(
-                test_publisher_config(8453),
+                test_publisher_config(chain_id),
                 Arc::new(RecordStreamAppendsRedisWriter {
                     appends: Mutex::new(Vec::new()),
                 }),
@@ -1255,7 +1504,7 @@ mod tests {
             .with_required_protocols(protocols.clone(), Vec::new()),
         );
         let service =
-            test_service_with_publisher(8453, BroadcasterBackend::Native, publisher.clone())
+            test_service_with_publisher(chain_id, BroadcasterBackend::Native, publisher.clone())
                 .with_chain_head_observer(observer.clone(), protocols, Vec::new());
         service.mark_upstream_connected().await;
         service.apply_feed_message(&native_feed(10)).await?;
