@@ -749,19 +749,20 @@ mod tests {
 
     #[test]
     fn bebop_malformed_token_is_rejected_without_disclosing_it() {
+        // Generic words can also appear in anyhow debug backtraces.
         for invalid in [
             "  ",
-            "private\0value",
-            "private\rvalue",
-            "private\tvalue",
-            "private\n\nvalue",
-            "private\r\nX-Extra: value",
-            "private=\nvalue",
-            "Bearer private",
+            "BebopFixtureCanary\0value",
+            "BebopFixtureCanary\rvalue",
+            "BebopFixtureCanary\tvalue",
+            "BebopFixtureCanary\n\nvalue",
+            "BebopFixtureCanary\r\nX-Extra: value",
+            "BebopFixtureCanary=\nvalue",
+            "Bearer BebopFixtureCanary",
         ] {
             let error = bebop_pricing_key(invalid).unwrap_err();
             assert!(error.to_string().contains("BEBOP_KEY"));
-            assert!(!format!("{error:?}").contains("private"));
+            assert!(!format!("{error:?}").contains("BebopFixtureCanary"));
         }
     }
 
