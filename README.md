@@ -70,6 +70,12 @@ With `ENABLE_RFQ_POOLS=true`, Base broadcasts Bebop, Native, and Metric. Ethereu
 
 Set `CHAIN_ID=8453` or `1`, and supply `BEBOP_KEY`, `NATIVE_API_KEY`, and `METRIC_API_KEY`. Ethereum also requires `HASHFLOW_USER` and `HASHFLOW_KEY`. Titan's public stream needs no API key. The optional `RFQ_MIN_TVL_USD` defaults to 100 USD for direct book providers.
 
+Use a single raw token for `BEBOP_KEY`. The broadcaster rejoins LF and CRLF
+line wraps inside a bearer token. Embedded spaces, blank lines, other control
+bytes and pasted header text fail before token discovery. Other providers keep
+publishing. Replace malformed or revoked credentials and restart the task to
+load the corrected environment. A valid header alone does not prove pricing access.
+
 To verify a Base Bebop key before a rollout, supply the raw token through
 `BEBOP_KEY` in a trusted shell and run the following from the repository root.
 The test uses the checked-in Base token list URL, opens the authenticated pricing

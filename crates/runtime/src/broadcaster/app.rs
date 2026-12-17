@@ -1368,7 +1368,8 @@ mod tests {
         crate::config::install_tls_provider();
         let mut config = shipped_base_bebop()?;
         config.bebop_key = std::env::var("BEBOP_KEY")?.trim().to_owned();
-        anyhow::ensure!(!config.bebop_key.is_empty(), "BEBOP_KEY is blank");
+        let wire_key = config.bebop_key.lines().collect::<String>();
+        anyhow::ensure!(!wire_key.is_empty(), "BEBOP_KEY is blank");
         config.token_refresh_timeout_ms = 10_000;
         let chain = config.chain_profile.chain;
         let mut providers = config.chain_profile.broadcaster_rfq_protocols();
@@ -1392,7 +1393,7 @@ mod tests {
             let update = update.map_err(|_| anyhow::anyhow!("Bebop feed failed"))?;
             let message = cache.apply_update(&update).await?;
             let wire = serde_json::to_string(&message)?;
-            anyhow::ensure!(!wire.contains(&config.bebop_key), "credential in broadcast");
+            anyhow::ensure!(!wire.contains(&wire_key), "credential in broadcast");
             let mut pairs = message
                 .partitions
                 .iter()

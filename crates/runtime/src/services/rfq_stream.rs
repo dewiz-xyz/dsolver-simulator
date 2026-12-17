@@ -53,6 +53,30 @@ const PROVIDER_RESTART_DELAY: Duration = Duration::from_secs(5);
 /// this many, which is about once a minute.
 const UNAVAILABLE_WARNING_INTERVAL: u32 = 12;
 
+/// Tycho adds the Bearer scheme. Accept a raw token wrapped at LF or CRLF,
+/// never header text, blank lines or arbitrary control-character stripping.
+fn bebop_pricing_key(raw: &str) -> Result<String> {
+    let invalid =
+        || anyhow!("Invalid BEBOP_KEY format. Supply one raw bearer token without headers");
+    let mut key = String::new();
+    for line in raw.trim().lines() {
+        if line.is_empty() {
+            return Err(invalid());
+        }
+        key.push_str(line);
+    }
+    // RFC 6750 b64token allows padding only at the end.
+    let body = key.trim_end_matches('=');
+    if body.is_empty()
+        || !body
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
+    {
+        return Err(invalid());
+    }
+    Ok(key)
+}
+
 pub async fn build_rfq_stream(
     provider_tokens: RfqProviderTokens,
     chain: Chain,
@@ -96,9 +120,14 @@ pub async fn build_rfq_stream(
         // unreachable keeps retrying by itself and the others publish meanwhile.
         let start = move || {
             let provider_tokens = provider_tokens.clone();
-            let config = config.clone();
+            let mut config = config.clone();
             let quote_tokens = Arc::clone(&quote_tokens);
             async move {
+                // Keep bad credentials on the provider-local, rate-limited start
+                // path. A failed WS handshake would otherwise restart discovery.
+                if protocol == "rfq:bebop" {
+                    config.bebop_key = bebop_pricing_key(&config.bebop_key)?;
+                }
                 let tokens = provider_tokens.for_provider(protocol).await?;
                 let book_config = BookFeedConfig {
                     chain,
@@ -698,6 +727,70 @@ mod tests {
 
     fn pair_id(id: u8) -> String {
         Bytes::from([id; 20]).to_string()
+    }
+
+    #[test]
+    fn bebop_wrapped_token_builds_the_same_pricing_header() -> Result<()> {
+        use reqwest::header::HeaderValue;
+
+        let clean = "fixture-A_1.+~/==";
+        assert_eq!(bebop_pricing_key(clean)?, clean);
+        for wrapped in ["fixture-A\n_1.+~/==", "  fixture-A\r\n_1.+~/==\n"] {
+            // Tycho supplies the scheme and uses the same HTTP header parser.
+            assert!(HeaderValue::from_str(&format!("Bearer {wrapped}")).is_err());
+            let key = bebop_pricing_key(wrapped)?;
+            assert_eq!(
+                HeaderValue::from_str(&format!("Bearer {key}"))?,
+                format!("Bearer {clean}")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bebop_malformed_token_is_rejected_without_disclosing_it() {
+        for invalid in [
+            "  ",
+            "private\0value",
+            "private\rvalue",
+            "private\tvalue",
+            "private\n\nvalue",
+            "private\r\nX-Extra: value",
+            "private=\nvalue",
+            "Bearer private",
+        ] {
+            let error = bebop_pricing_key(invalid).unwrap_err();
+            assert!(error.to_string().contains("BEBOP_KEY"));
+            assert!(!format!("{error:?}").contains("private"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bad_bebop_key_retries_without_token_requests_or_empty_updates() -> Result<()> {
+        let endpoint = TokenEndpoint::spawn(TokenEndpointReply::Hang).await?;
+        let mut updates = build_rfq_stream(
+            bebop_tokens(&endpoint)?,
+            Chain::Base,
+            &[ProtocolKind::Bebop],
+            RFQConfig {
+                bebop_key: "invalid\0key".into(),
+                native_key: String::new(),
+                metric_key: String::new(),
+                min_tvl_usd: 100.0,
+                hashflow_user: String::new(),
+                hashflow_key: String::new(),
+                liquorice_user: String::new(),
+                liquorice_key: String::new(),
+            },
+        )
+        .await?;
+        assert!(
+            tokio::time::timeout(PROVIDER_RESTART_DELAY * 3, updates.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(endpoint.requests(), 0);
+        Ok(())
     }
 
     #[tokio::test]
