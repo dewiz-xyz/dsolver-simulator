@@ -2290,7 +2290,7 @@ fn enqueue_state_history_update(
     update: Result<StateHistoryUpdateProjection>,
 ) {
     let result = update.and_then(|update| {
-        state_history.observe_book_update(&update);
+        state_history.observe_update(&update);
         delta_entry_from_update(
             entry.chain_id,
             publisher.generation,
