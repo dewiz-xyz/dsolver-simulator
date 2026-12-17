@@ -50,10 +50,11 @@ pub enum ProtocolKind {
     TitanGoliath,
     TitanStelaxis,
     TitanElZorro,
+    TitanMetric,
 }
 
 impl ProtocolKind {
-    pub const ALL: [ProtocolKind; 42] = [
+    pub const ALL: [ProtocolKind; 43] = [
         ProtocolKind::UniswapV2,
         ProtocolKind::UniswapV3,
         ProtocolKind::UniswapV4,
@@ -96,6 +97,7 @@ impl ProtocolKind {
         ProtocolKind::TitanGoliath,
         ProtocolKind::TitanStelaxis,
         ProtocolKind::TitanElZorro,
+        ProtocolKind::TitanMetric,
     ];
 
     /// A named venue on Titan's Ethereum price-level stream.
@@ -147,6 +149,7 @@ impl ProtocolKind {
             ProtocolKind::TitanGoliath => "pricelevelstream:goliath",
             ProtocolKind::TitanStelaxis => "pricelevelstream:stelaxis",
             ProtocolKind::TitanElZorro => "pricelevelstream:elzorro",
+            ProtocolKind::TitanMetric => "pricelevelstream:metric",
         }
     }
 
@@ -247,6 +250,7 @@ impl ProtocolKind {
             "pricelevelstream:goliath" => Some(ProtocolKind::TitanGoliath),
             "pricelevelstream:stelaxis" => Some(ProtocolKind::TitanStelaxis),
             "pricelevelstream:elzorro" => Some(ProtocolKind::TitanElZorro),
+            "pricelevelstream:metric" => Some(ProtocolKind::TitanMetric),
             _ => None,
         }
     }
@@ -271,7 +275,7 @@ mod tests {
 
     use super::*;
 
-    const CANONICAL_PROTOCOL_SYSTEM_CASES: [(&str, ProtocolKind); 42] = [
+    const CANONICAL_PROTOCOL_SYSTEM_CASES: [(&str, ProtocolKind); 43] = [
         ("uniswap_v2", ProtocolKind::UniswapV2),
         ("sushiswap_v2", ProtocolKind::SushiswapV2),
         ("pancakeswap_v2", ProtocolKind::PancakeswapV2),
@@ -320,6 +324,7 @@ mod tests {
         ("pricelevelstream:goliath", ProtocolKind::TitanGoliath),
         ("pricelevelstream:stelaxis", ProtocolKind::TitanStelaxis),
         ("pricelevelstream:elzorro", ProtocolKind::TitanElZorro),
+        ("pricelevelstream:metric", ProtocolKind::TitanMetric),
     ];
 
     const CANONICAL_PROTOCOL_TYPE_CASES: [(&str, ProtocolKind); 20] = [

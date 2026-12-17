@@ -190,6 +190,7 @@ impl DecoderConfig {
                     ProtocolKind::TitanGoliath,
                     ProtocolKind::TitanStelaxis,
                     ProtocolKind::TitanElZorro,
+                    ProtocolKind::TitanMetric,
                 ][..],
             ),
         ] {
