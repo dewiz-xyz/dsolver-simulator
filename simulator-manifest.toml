@@ -27,6 +27,10 @@ id = "vm:liquidityparty"
 backend = "vm"
 
 [[protocols]]
+id = "pricelevelstream:metric"
+backend = "rfq"
+
+[[protocols]]
 id = "pricelevelstream:fermiswap"
 backend = "rfq"
 
@@ -232,8 +236,8 @@ vm_protocols = []
 # Ethereum v4 is broadcast-only until one guarded simulator subscription can retain the VM set.
 # TODO: Liquorice simulation is wired, but our current router doesn't support it. We'll revisit it in the future.
 rfq_protocols = ["rfq:bebop", "rfq:native", "rfq:metric", "rfq:hashflow"]
-# Titan publishes independently of mined blocks. Metric uses its direct book feed once.
-broadcaster_only_rfq_protocols = ["pricelevelstream:fermiswap", "pricelevelstream:kipseli", "pricelevelstream:bebop", "pricelevelstream:taurusfi", "pricelevelstream:tempest", "pricelevelstream:goliath", "pricelevelstream:stelaxis", "pricelevelstream:elzorro"]
+# Titan publishes independently of mined blocks. Select only one Metric source per writer.
+broadcaster_only_rfq_protocols = ["pricelevelstream:fermiswap", "pricelevelstream:kipseli", "pricelevelstream:bebop", "pricelevelstream:taurusfi", "pricelevelstream:tempest", "pricelevelstream:goliath", "pricelevelstream:stelaxis", "pricelevelstream:elzorro", "pricelevelstream:metric"]
 route_policy = "ethereum"
 
 [[chains]]

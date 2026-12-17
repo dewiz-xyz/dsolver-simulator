@@ -820,6 +820,21 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires BEBOP_KEY and NATIVE_API_KEY; reads live Ethereum books"]
+    async fn live_ethereum_bebop_native_and_titan_metric() -> Result<()> {
+        crate::config::install_tls_provider();
+        live_book_broadcast(
+            Chain::Ethereum,
+            &[
+                ProtocolKind::Bebop,
+                ProtocolKind::NativeRfq,
+                ProtocolKind::TitanMetric,
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test]
     #[ignore = "requires HASHFLOW_USER and HASHFLOW_KEY; reads live Ethereum books"]
     async fn live_ethereum_hashflow_broadcast() -> Result<()> {
         live_book_broadcast(Chain::Ethereum, &[ProtocolKind::Hashflow]).await
@@ -865,9 +880,9 @@ mod tests {
             RfqProviderTokens::new(RfqProviderTokensConfig {
                 tokens: store,
                 chain,
-                token_refresh_timeout: Duration::from_secs(1),
+                token_refresh_timeout: Duration::from_secs(10),
                 protocols,
-                bebop_url: "",
+                bebop_url: "https://api.bebop.xyz/pmm/ethereum/v3/tokens",
                 hashflow_filename: concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/../../hashflow_supported_tokens.csv"
@@ -882,8 +897,7 @@ mod tests {
                 native_key: std::env::var("NATIVE_API_KEY").unwrap_or_default(),
                 metric_key: std::env::var("METRIC_API_KEY").unwrap_or_default(),
                 min_tvl_usd: 100.0,
-
-                bebop_key: String::new(),
+                bebop_key: std::env::var("BEBOP_KEY").unwrap_or_default(),
                 hashflow_user: std::env::var("HASHFLOW_USER").unwrap_or_default(),
                 hashflow_key: std::env::var("HASHFLOW_KEY").unwrap_or_default(),
                 liquorice_user: String::new(),
@@ -911,6 +925,13 @@ mod tests {
             anyhow::Ok(())
         })
         .await??;
+        assert_eq!(
+            seen,
+            protocols
+                .iter()
+                .map(|kind| kind.as_str().to_owned())
+                .collect()
+        );
         Ok(())
     }
     fn verify_live_update(

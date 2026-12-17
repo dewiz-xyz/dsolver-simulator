@@ -186,7 +186,14 @@ pub fn load_broadcaster_config() -> BroadcasterConfig {
     let stream = load_stream_config();
     let memory = MemoryConfig::from_env();
     let tuning = load_broadcaster_tuning();
-    let chain_profile = resolved_chain.chain_profile;
+    let mut chain_profile = resolved_chain.chain_profile;
+    if network.enable_rfq_pools {
+        let requested = env::var("BROADCASTER_RFQ_PROTOCOLS").ok();
+        if let Err(message) = select_broadcaster_books(&mut chain_profile, requested.as_deref()) {
+            eprintln!("Invalid BROADCASTER_RFQ_PROTOCOLS: {message}");
+            std::process::exit(2);
+        }
+    }
     let rfq_protocols = chain_profile.broadcaster_rfq_protocols();
     let rfq_enabled = rfq_effectively_enabled(network.enable_rfq_pools, &chain_profile);
     let (bebop_key, hashflow_user, hashflow_key, liquorice_user, liquorice_key) =
@@ -248,6 +255,46 @@ fn load_enabled_provider_key(enabled: bool, key: &str) -> String {
     } else {
         String::new()
     }
+}
+
+/// Narrow the writer profile before collecting credentials or building partitions.
+/// A writer without an override retains its existing direct Metric subscription.
+fn select_broadcaster_books(
+    profile: &mut ChainProfile,
+    requested: Option<&str>,
+) -> Result<(), String> {
+    let Some(requested) = requested else {
+        if profile.rfq_protocols.contains(&ProtocolKind::Metric) {
+            profile
+                .broadcaster_only_rfq_protocols
+                .retain(|kind| *kind != ProtocolKind::TitanMetric);
+        }
+        return Ok(());
+    };
+    let available = profile.broadcaster_rfq_protocols();
+    let mut selected = std::collections::BTreeSet::new();
+    for name in requested.split(',').map(str::trim) {
+        let kind = available
+            .iter()
+            .find(|kind| kind.as_str() == name)
+            .ok_or_else(|| {
+                format!(
+                    "unknown or unavailable provider {name:?} for {}",
+                    profile.chain
+                )
+            })?;
+        if !selected.insert(*kind) {
+            return Err(format!("duplicate provider {name}"));
+        }
+    }
+    if selected.contains(&ProtocolKind::Metric) && selected.contains(&ProtocolKind::TitanMetric) {
+        return Err("select only one Metric feed".into());
+    }
+    profile.rfq_protocols.retain(|kind| selected.contains(kind));
+    profile
+        .broadcaster_only_rfq_protocols
+        .retain(|kind| selected.contains(kind));
+    Ok(())
 }
 
 fn rfq_effectively_enabled(enable_rfq_pools: bool, chain_profile: &ChainProfile) -> bool {
@@ -1040,7 +1087,8 @@ mod tests {
         std::env::set_var("STATE_HISTORY_CHECKPOINT_BLOCK_INTERVAL", "300");
     }
 
-    const CONFIG_TEST_ENV_KEYS: [&str; 16] = [
+    const CONFIG_TEST_ENV_KEYS: [&str; 17] = [
+        "BROADCASTER_RFQ_PROTOCOLS",
         "CHAIN_ID",
         "ENABLE_RFQ_POOLS",
         "HASHFLOW_FILENAME_CSV",
@@ -1110,6 +1158,7 @@ mod tests {
         std::env::set_var("ENABLE_RFQ_POOLS", "false");
         std::env::set_var("TYCHO_API_KEY", "test-api-key");
         std::env::remove_var("HASHFLOW_FILENAME_CSV");
+        std::env::remove_var("BROADCASTER_RFQ_PROTOCOLS");
         std::env::remove_var("TOKEN_SNAPSHOT_TIMEOUT_MS");
         clear_broadcaster_redis_env();
         for key in [
@@ -1206,8 +1255,8 @@ mod tests {
             .broadcaster_native_protocols()
             .contains(&ProtocolKind::UniswapV4Hooks));
         assert!(chain.chain_profile.broadcaster_vm_protocols().is_empty());
-        assert_eq!(chain.chain_profile.broadcaster_rfq_protocols().len(), 12);
-        assert_eq!(chain.chain_profile.broadcaster_only_rfq_protocols.len(), 8);
+        assert_eq!(chain.chain_profile.broadcaster_rfq_protocols().len(), 13);
+        assert_eq!(chain.chain_profile.broadcaster_only_rfq_protocols.len(), 9);
         assert!(!chain
             .chain_profile
             .native_protocols
@@ -1919,10 +1968,77 @@ route_policy = " default "
             Some("https://api.liquorice.tech/v1/solver/supported-tokens")
         );
         assert_eq!(config.bebop_key, "bebop-key");
+        assert_eq!(config.chain_profile.broadcaster_rfq_protocols().len(), 12);
+        assert!(!config
+            .chain_profile
+            .broadcaster_rfq_protocols()
+            .contains(&ProtocolKind::TitanMetric));
         assert_eq!(config.hashflow_user, "hashflow-user");
         assert_eq!(config.hashflow_key, "hashflow-key");
         assert!(config.liquorice_user.is_empty());
         assert!(config.liquorice_key.is_empty());
+    }
+
+    #[test]
+    fn ethereum_writer_selects_direct_quotes_and_titan_metric_before_loading_keys() {
+        let config = with_isolated_config_env(None, || {
+            clear_rfq_credential_env();
+            std::env::set_var("ENABLE_RFQ_POOLS", "true");
+            std::env::set_var(
+                "BROADCASTER_RFQ_PROTOCOLS",
+                "rfq:native, rfq:bebop,pricelevelstream:metric",
+            );
+            std::env::set_var("NATIVE_API_KEY", "native-key");
+            std::env::set_var("BEBOP_KEY", "bebop-key");
+            load_broadcaster_config()
+        });
+        assert_eq!(
+            config.chain_profile.broadcaster_rfq_protocols(),
+            [
+                ProtocolKind::Bebop,
+                ProtocolKind::NativeRfq,
+                ProtocolKind::TitanMetric
+            ]
+        );
+        assert!(config.metric_key.is_empty() && config.hashflow_key.is_empty());
+        assert_eq!(config.native_key, "native-key");
+        assert_eq!(config.bebop_key, "bebop-key");
+        for kind in [
+            ProtocolKind::Etherfi,
+            ProtocolKind::LidoV4,
+            ProtocolKind::Rocketpool,
+            ProtocolKind::AeroBasic,
+        ] {
+            assert!(config
+                .chain_profile
+                .broadcaster_native_protocols()
+                .contains(&kind));
+        }
+    }
+
+    #[test]
+    fn writer_rejects_invalid_book_selection() {
+        for choice in [
+            "",
+            "rfq:unknown",
+            "rfq:bebop,rfq:bebop",
+            "rfq:metric,pricelevelstream:metric",
+            "uniswap_v2",
+        ] {
+            let mut profile =
+                with_isolated_config_env(None, || load_broadcaster_config().chain_profile);
+            assert!(
+                super::select_broadcaster_books(&mut profile, Some(choice)).is_err(),
+                "{choice}"
+            );
+        }
+        let mut base = with_isolated_config_env(None, || {
+            std::env::set_var("CHAIN_ID", "8453");
+            load_broadcaster_config().chain_profile
+        });
+        assert!(
+            super::select_broadcaster_books(&mut base, Some("pricelevelstream:metric")).is_err()
+        );
     }
 
     #[test]

@@ -591,7 +591,8 @@ impl BroadcasterSnapshotCache {
         &self,
         feed: &FeedMessage<BlockHeader>,
     ) -> Result<Option<BroadcasterUpdateMessage>> {
-        let staged = self.stage_feed_message(feed).await?;
+        let tokens = self.pool_tokens(feed).await;
+        let staged = self.stage_feed_message(feed, tokens).await?;
         let message = staged.message.clone();
         self.commit_staged_update(staged).await?;
         Ok(message)
@@ -614,17 +615,57 @@ impl BroadcasterSnapshotCache {
         })
     }
 
+    /// Original Dewiz code. Resolve only newly referenced Ethereum pool
+    /// addresses outside the lifecycle lock. An upstream token takes precedence.
+    pub(crate) async fn pool_tokens(
+        &self,
+        feed: &FeedMessage<BlockHeader>,
+    ) -> BTreeMap<Bytes, Token> {
+        let Some(catalog) = &self.token_catalog else {
+            return BTreeMap::new();
+        };
+        if catalog.tokens.chain() != tycho_simulation::tycho_common::models::Chain::Ethereum {
+            return BTreeMap::new();
+        }
+        let mut addresses: BTreeSet<_> = feed
+            .state_msgs
+            .values()
+            .flat_map(|msg| msg.snapshots.states.values())
+            .flat_map(|pool| pool.component.tokens.iter().cloned())
+            .collect();
+        if addresses.is_empty() {
+            return BTreeMap::new();
+        }
+        for delta in feed
+            .state_msgs
+            .values()
+            .filter_map(|msg| msg.deltas.as_ref())
+        {
+            for address in delta.new_tokens.keys() {
+                addresses.remove(address);
+            }
+        }
+        let mut tokens = catalog.tokens.pool_tokens(addresses).await;
+        tokens.retain(|_, token| token.quality >= catalog.min_quality);
+        tokens
+    }
+
     pub(crate) async fn stage_feed_message(
         &self,
         feed: &FeedMessage<BlockHeader>,
+        pool_tokens: BTreeMap<Bytes, Token>,
     ) -> Result<BroadcasterStagedUpdate> {
-        let message = BroadcasterUpdateMessage::from_tycho_feed_message(feed)?;
+        let mut message = BroadcasterUpdateMessage::from_tycho_feed_message(feed)?;
         ensure_configured_update_backends(&message, &self.configured_backends)?;
         // Replacement compaction clears delta tokens, so retain them from the accepted input.
-        let new_tokens = self
+        let mut new_tokens = self
             .token_catalog
             .as_ref()
             .map_or_else(Vec::new, |_| raw_update_new_tokens(&message));
+        if !pool_tokens.is_empty() {
+            attach_pool_tokens(&mut message, &pool_tokens);
+            new_tokens.extend(pool_tokens.into_values());
+        }
         let guard = self.inner.read().await;
         let mut expected_protocols = guard.expected_protocols.clone();
         expected_protocols.extend(feed.sync_states.keys().cloned());
@@ -1643,6 +1684,29 @@ fn validate_update_message_applicable(
     }
 
     Ok(())
+}
+
+// The live stream needs the same metadata as the snapshot catalog. Keep it
+// scoped to each pool's protocol so a consumer can subscribe to any subset.
+fn attach_pool_tokens(message: &mut BroadcasterUpdateMessage, tokens: &BTreeMap<Bytes, Token>) {
+    for msg in message.partitions.iter_mut().flat_map(|p| &mut p.messages) {
+        let Some(delta) = &mut msg.message.deltas else {
+            continue;
+        };
+        let referenced = msg
+            .message
+            .snapshots
+            .states
+            .values()
+            .flat_map(|pool| &pool.component.tokens)
+            .filter_map(|address| tokens.get(address));
+        for token in referenced {
+            delta
+                .new_tokens
+                .entry(token.address.clone())
+                .or_insert_with(|| token.clone());
+        }
+    }
 }
 
 fn raw_update_new_tokens(message: &BroadcasterUpdateMessage) -> Vec<Token> {
@@ -4377,6 +4441,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pool_token_backfill_is_committed_with_the_snapshot_and_carried_on_live_additions(
+    ) -> Result<()> {
+        use crate::models::tokens::TokenStore;
+        use std::{sync::Arc, time::Duration};
+
+        let store = Arc::new(TokenStore::local_only(
+            HashMap::new(),
+            Chain::Ethereum,
+            Duration::from_secs(1),
+        ));
+        let cache = BroadcasterSnapshotCache::with_token_catalog(
+            1,
+            vec![BroadcasterBackend::Native],
+            Arc::clone(&store),
+            0,
+        );
+        let header = linked_header(10, 10, 9);
+        let initial = raw_feed(
+            vec![(
+                "uniswap_v2",
+                raw_snapshot_message("uniswap_v2", header.clone(), 7),
+            )],
+            vec![("uniswap_v2", header.clone())],
+        );
+        let token = dummy_token(7, "SEVEN");
+        let additions = BTreeMap::from([(token.address.clone(), token.clone())]);
+        let staged = cache.stage_feed_message(&initial, additions).await?;
+        assert!(store.get(&token.address).await.is_none());
+        cache.commit_staged_update(staged).await?;
+        assert_eq!(store.get(&token.address).await, Some(token.clone()));
+
+        let next = linked_header(11, 11, 10);
+        let mut live = raw_snapshot_message("uniswap_v2", next.clone(), 7);
+        let mut changes = BlockAggregatedChanges::default();
+        let upstream = dummy_token(8, "UPSTREAM");
+        changes
+            .new_tokens
+            .insert(upstream.address.clone(), upstream.clone());
+        live.deltas = Some(changes);
+        store.insert_batch([dummy_token(8, "CACHED")]).await;
+        let update = raw_feed(vec![("uniswap_v2", live)], vec![("uniswap_v2", next)]);
+        let supplemental = cache.pool_tokens(&update).await;
+        assert_eq!(supplemental.len(), 1);
+        let staged = cache.stage_feed_message(&update, supplemental).await?;
+        let delta = staged
+            .message()
+            .and_then(|msg| msg.partitions.first())
+            .and_then(|part| part.messages.first())
+            .and_then(|msg| msg.message.deltas.as_ref())
+            .ok_or_else(|| anyhow!("missing live delta"))?;
+        assert_eq!(delta.new_tokens.get(&token.address), Some(&token));
+        assert_eq!(
+            delta
+                .new_tokens
+                .get(&upstream.address)
+                .map(|t| t.symbol.as_str()),
+            Some("UPSTREAM")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pool_token_backfill_respects_the_catalog_floor_and_chain() {
+        use crate::models::tokens::TokenStore;
+        use std::{sync::Arc, time::Duration};
+
+        let header = linked_header(10, 10, 9);
+        let feed = raw_feed(
+            vec![(
+                "uniswap_v2",
+                raw_snapshot_message("uniswap_v2", header.clone(), 7),
+            )],
+            vec![("uniswap_v2", header)],
+        );
+        for (chain, expected) in [(Chain::Base, 0), (Chain::Ethereum, 1)] {
+            let store = Arc::new(TokenStore::local_only(
+                HashMap::new(),
+                chain,
+                Duration::from_secs(1),
+            ));
+            let mut admitted = dummy_token(7, "SEVEN");
+            admitted.quality = 50;
+            store.insert_batch([admitted, dummy_token(8, "LOW")]).await;
+            let cache = BroadcasterSnapshotCache::with_token_catalog(
+                chain.id(),
+                vec![BroadcasterBackend::Native],
+                store,
+                50,
+            );
+            assert_eq!(cache.pool_tokens(&feed).await.len(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn fresh_replacement_waits_for_aligned_protocol_candidates_before_publication(
     ) -> Result<()> {
         let cache = BroadcasterSnapshotCache::new(1, vec![BroadcasterBackend::Native]);
@@ -4962,18 +5120,21 @@ mod tests {
             component_state_delta("pool-0001", [("value", DtoBytes::from([77u8; 32]))], []),
         );
         let staged = cache
-            .stage_feed_message(&raw_feed(
-                vec![(
-                    "uniswap_v2",
-                    StateSyncMessage {
-                        header: block_11.clone(),
-                        snapshots: Snapshot::default(),
-                        deltas: Some(changes),
-                        removed_components: HashMap::new(),
-                    },
-                )],
-                vec![("uniswap_v2", block_11)],
-            ))
+            .stage_feed_message(
+                &raw_feed(
+                    vec![(
+                        "uniswap_v2",
+                        StateSyncMessage {
+                            header: block_11.clone(),
+                            snapshots: Snapshot::default(),
+                            deltas: Some(changes),
+                            removed_components: HashMap::new(),
+                        },
+                    )],
+                    vec![("uniswap_v2", block_11)],
+                ),
+                BTreeMap::new(),
+            )
             .await?;
 
         assert!(matches!(

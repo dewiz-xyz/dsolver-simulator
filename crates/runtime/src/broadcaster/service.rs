@@ -1176,8 +1176,9 @@ impl BroadcasterServiceState {
                 "broadcaster recovery worker terminated: {error}"
             ));
         }
+        let tokens = self.cache.pool_tokens(feed).await;
         let _gate = self.lifecycle_gate.lock().await;
-        let staged = self.cache.stage_feed_message(feed).await?;
+        let staged = self.cache.stage_feed_message(feed, tokens).await?;
         let publishes_update = staged.publishes_update();
         let native_progress = (!staged.has_replacement_ready())
             .then(|| {

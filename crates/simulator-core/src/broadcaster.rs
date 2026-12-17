@@ -239,7 +239,8 @@ impl BroadcasterBackend {
             | ProtocolKind::TitanTempest
             | ProtocolKind::TitanGoliath
             | ProtocolKind::TitanStelaxis
-            | ProtocolKind::TitanElZorro => Self::PropAmm,
+            | ProtocolKind::TitanElZorro
+            | ProtocolKind::TitanMetric => Self::PropAmm,
             _ => Self::Native,
         }
     }

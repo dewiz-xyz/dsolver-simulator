@@ -64,11 +64,21 @@ have been removed.
 
 ## Tycho 0.525.0 broadcasting
 
-This branch preserves the current replay bootstrap API and enables 12 hosted on-chain feeds on Base and 21 on Ethereum. Balancer V2 and V3 are disabled. The Ethereum broadcaster subscribes to the three VM systems selected in the manifest.
+The broadcaster selects 12 hosted on-chain feeds on Base and 17 on Ethereum. Both VM lists are empty. Ethereum includes Ether.fi, Lido V4, Rocket Pool and Aero Basic. For Ethereum Aero Basic only, the broadcaster caps the entry threshold at 0.1 ETH and applies the configured keep ratio to that threshold. Other pools retain the configured TVL thresholds.
 
-With `ENABLE_RFQ_POOLS=true`, Base broadcasts Bebop, Native, and Metric. Ethereum broadcasts those providers plus Hashflow and eight Titan propAMMs: FermiSwap, Kipseli, Bebop, TaurusFi, Tempest, Goliath, Stelaxis, and ElZorro. Metric uses the direct feed. Its books and Titan’s named venues use the `prop_amm` partition. Direct Native, Hashflow and Bebop use `rfq`. See the [partition rollout](docs/state_history.md#book-partition-rollout) for the reader and writer deployment sequence.
+With `ENABLE_RFQ_POOLS=true`, the default Base providers are Bebop, Native and direct Metric. Ethereum defaults to those three plus Hashflow and eight Titan venues. The default direct providers require `BEBOP_KEY`, `NATIVE_API_KEY` and `METRIC_API_KEY`, plus `HASHFLOW_USER` and `HASHFLOW_KEY` on Ethereum. `RFQ_MIN_TVL_USD` defaults to 100 USD for direct books.
 
-Set `CHAIN_ID=8453` or `1`, and supply `BEBOP_KEY`, `NATIVE_API_KEY`, and `METRIC_API_KEY`. Ethereum also requires `HASHFLOW_USER` and `HASHFLOW_KEY`. Titan's public stream needs no API key. The optional `RFQ_MIN_TVL_USD` defaults to 100 USD for direct book providers.
+To publish only direct Bebop, Native and Titan Metric on Ethereum, set these values on the broadcaster and provide `BEBOP_KEY` and `NATIVE_API_KEY` through its secret environment.
+
+```sh
+CHAIN_ID=1
+ENABLE_RFQ_POOLS=true
+BROADCASTER_RFQ_PROTOCOLS=rfq:bebop,rfq:native,pricelevelstream:metric
+```
+
+The optional list selects a subset of the chain manifest before credentials are loaded. Each entry must be unique. Choose one Metric source per writer. Titan's public stream requires no key. Direct Bebop and Native use the `rfq` partition, and Metric uses `prop_amm`. Check [reader compatibility](docs/state_history.md#book-partition-rollout) before rolling out a new protocol ID.
+
+Run `cargo test --locked -p runtime --lib live_ethereum_bebop_native_and_titan_metric -- --ignored` with the two keys to check live publication and price round trips. This test submits no trades.
 
 To verify a Base Bebop key before a rollout, supply the raw token through
 `BEBOP_KEY` in a trusted shell and run the following from the repository root.
