@@ -6257,6 +6257,7 @@ dependencies = [
  "alloy-provider",
  "alloy-transport",
  "anyhow",
+ "async-trait",
  "broadcaster-replay-client",
  "chrono",
  "csv",
@@ -6285,6 +6286,7 @@ dependencies = [
  "tycho-common",
  "tycho-simulation",
  "typetag",
+ "uuid",
 ]
 
 [[package]]

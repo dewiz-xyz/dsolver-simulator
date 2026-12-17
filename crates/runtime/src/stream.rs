@@ -1892,6 +1892,71 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn base_resync_shutdown_cancels_a_pending_build() -> anyhow::Result<()> {
+        let stop = CancellationToken::new();
+        let building = Arc::new(Notify::new());
+        let started = Arc::clone(&building);
+        let task = tokio::spawn(super::supervise_base_raw_stream(
+            move || async move {
+                started.notify_one();
+                std::future::pending::<anyhow::Result<(tokio::task::JoinHandle<()>, TestRawStream)>>().await
+            },
+            Arc::new(StreamHealth::new()),
+            test_supervisor_config(),
+            test_recovery_config(),
+            BroadcasterStreamControls {
+                service: test_service(8453, BroadcasterBackend::Native),
+                stop: stop.clone(),
+            },
+        ));
+        timeout(Duration::from_secs(5), building.notified()).await?;
+        stop.cancel();
+        timeout(Duration::from_secs(5), task).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn base_resync_shutdown_finishes_the_accepted_raw_append() -> anyhow::Result<()> {
+        let redis_writer = Arc::new(WaitAppendRedisWriter::default());
+        let (state_history, _) = test_state_history_runtime(8);
+        let publisher = Arc::new(
+            BroadcasterRedisPublisher::new(test_publisher_config(8453), redis_writer.clone())
+                .with_state_history(Arc::clone(&state_history)),
+        );
+        publisher
+            .promote(
+                vec![BroadcasterBackendHead::new(BroadcasterBackend::Native, 0)],
+                "test_active",
+            )
+            .await?;
+        let service =
+            test_service_with_publisher(8453, BroadcasterBackend::Native, Arc::clone(&publisher));
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(super::supervise_base_raw_stream(
+            || async {
+                let stream = futures::stream::iter([Ok(native_feed(10)), Ok(native_feed(11))])
+                    .chain(futures::stream::pending());
+                Ok((tokio::spawn(std::future::pending()), stream))
+            },
+            Arc::new(StreamHealth::new()),
+            test_supervisor_config(),
+            test_recovery_config(),
+            BroadcasterStreamControls {
+                service,
+                stop: stop.clone(),
+            },
+        ));
+        timeout(Duration::from_secs(5), redis_writer.started.notified()).await?;
+        stop.cancel();
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        redis_writer.release.notify_one();
+        timeout(Duration::from_secs(5), task).await???;
+        assert_eq!(state_history.handle.status().enqueued_deltas, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn shutdown_finishes_current_update_before_stopping() -> anyhow::Result<()> {
         let redis_writer = Arc::new(WaitAppendRedisWriter::default());
         let (state_history, _) = test_state_history_runtime(8);

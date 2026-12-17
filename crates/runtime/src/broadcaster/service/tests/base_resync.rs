@@ -119,6 +119,29 @@ async fn trigger_gap(sessions: &mut Sessions) -> Result<FeedSender> {
 #[tokio::test]
 async fn rebuilds_only_the_feed_and_rechecks_rpc_without_another_block() -> Result<()> {
     let (service, writer, observer) = active_writer().await?;
+    // Drain the immediate startup export. Only a wake can run the next one in time.
+    let old = service
+        .snapshot_artifact
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| anyhow!("no snapshot"))?;
+    crate::broadcaster::app::spawn_snapshot_artifact_refresh_task(
+        vec![service.clone()],
+        Duration::from_secs(3600),
+    );
+    timeout(LIMIT, async {
+        while service
+            .snapshot_artifact
+            .read()
+            .await
+            .as_ref()
+            .is_none_or(|a| Arc::ptr_eq(&old, a))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
     let generation = writer.active_generation().await;
     let before = writer.appends().await.len();
     let stop = CancellationToken::new();
@@ -151,6 +174,18 @@ async fn rebuilds_only_the_feed_and_rechecks_rpc_without_another_block() -> Resu
     })
     .await?;
     assert!(service.base_resync_committed().await);
+    let session = service
+        .create_snapshot_session(LIMIT)
+        .await?
+        .ok_or_else(|| anyhow!("no post-commit session"))?;
+    let boundary = service
+        .redis_publisher
+        .status_snapshot()
+        .await
+        .replay_boundary
+        .ok_or_else(|| anyhow!("no commit boundary"))?;
+    assert!(boundary.exclusive_message_seq > old.redis_replay_boundary.exclusive_message_seq);
+    assert_eq!(session.redis_replay_boundary, boundary);
     observer.observe_for_test(head(14));
     fresh.send(Ok(snapshot(14))).await?;
     timeout(LIMIT, async {
@@ -247,5 +282,56 @@ async fn silent_replacement_exhausts_the_budget_instead_of_looping() -> Result<(
     assert!(err.to_string().contains("gap budget"));
     assert!(sessions.try_recv().is_err());
     assert_eq!(writer.appends().await.len(), before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_alone_does_not_admit_sessions_before_snapshot_installation() -> Result<()> {
+    let (service, _, observer) = active_writer().await?;
+    service.begin_base_resync().await?;
+    service.mark_upstream_connected().await;
+    observer.observe_for_test(head(13));
+    service.apply_feed_message(&snapshot(13)).await?;
+    wait_for_committed_recovery(&service, 13, LIMIT).await?;
+    assert_eq!(
+        service.status_snapshot().await.readiness,
+        BroadcasterReadiness::UpstreamRecovering
+    );
+    assert!(!service.base_resync_committed().await);
+    assert!(service.create_snapshot_session(LIMIT).await?.is_none());
+    BroadcasterServiceState::run_snapshot_export_preflight(std::slice::from_ref(&service)).await?;
+    assert!(service.base_resync_committed().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_gap_fences_a_passive_candidate_before_supervisor_exit() -> Result<()> {
+    let writer = ServiceFakeRedisWriter::default();
+    let mut config = publisher_config();
+    config.chain_id = 8453;
+    let service = BroadcasterServiceState::with_lifecycle_gate(
+        8_388_608,
+        BroadcasterSnapshotCache::new(8453, vec![BroadcasterBackend::Native]),
+        BroadcasterUpstreamState::default(),
+        Arc::new(BroadcasterRedisPublisher::new(
+            config,
+            Arc::new(writer.clone()),
+        )),
+        Arc::new(Mutex::new(())),
+    );
+    service.mark_upstream_connected().await;
+    service.apply_feed_message(&snapshot(10)).await?;
+    let services = std::slice::from_ref(&service);
+    let candidate = super::super::prepare_startup_snapshot_candidate(services)
+        .await?
+        .ok_or_else(|| anyhow!("no passive candidate"))?;
+    let gap = service.apply_feed_message(&snapshot(12)).await;
+    assert!(gap.is_err_and(|e| e.is::<crate::broadcaster::state::TychoHeaderGap>()));
+    // Promotion was queued before the gap and wins the gate before the supervisor.
+    let promotion =
+        super::super::promote_prepared_startup_candidate(services, candidate, "test_active".into())
+            .await;
+    assert!(promotion.is_err());
+    assert_eq!(writer.active_generation().await, 0);
     Ok(())
 }

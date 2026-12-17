@@ -41,9 +41,8 @@ where
     let monitor = monitor_broadcaster_recovery(&controls.service, recovery, Instant::now());
     let result = tokio::select! {
         biased;
-        () = controls.stop.cancelled() => return Ok(()),
-        exit = monitor => Ok(RawStreamCompletion::Stream(exit)),
         result = run_sessions(build, health, cfg, &controls) => result,
+        exit = monitor => Ok(RawStreamCompletion::Stream(exit)),
     };
     match result {
         Ok(completion) => completion.finish(&controls).await,
@@ -81,7 +80,7 @@ where
             .await
             .context("Base resync could not fence the old feed in time")??;
         }
-        let session = async {
+        let connect = async {
             if let Some(stopped) = old {
                 stopped
                     .await
@@ -92,6 +91,20 @@ where
                 .built
                 .await
                 .context("Base Tycho worker exited during build")?;
+            Ok::<_, anyhow::Error>((built, worker.stop, worker.stopped))
+        };
+        let session = async {
+            // Once connected, only the stream loop may handle shutdown, between
+            // frames. Dropping an in-flight append could lose its history record.
+            let (built, stop, stopped) = tokio::select! {
+                biased;
+                () = controls.stop.cancelled() => {
+                    return Ok((RawStreamCompletion::Stream(super::stream_exit(
+                        StreamRestartReason::Stopped, None,
+                    )), None));
+                }
+                result = connect => result?,
+            };
             let completion = run_raw_session(
                 built,
                 Arc::clone(&health),
@@ -100,8 +113,8 @@ where
                 pause_epoch,
             )
             .await?;
-            drop(worker.stop);
-            Ok::<_, anyhow::Error>((completion, worker.stopped))
+            drop(stop);
+            Ok::<_, anyhow::Error>((completion, Some(stopped)))
         };
         tokio::pin!(session);
         let (completion, stopped) = if resyncing {
@@ -122,7 +135,7 @@ where
                     event = "tycho_base_resync_started",
                     "Discarding the discontinuous feed and rebuilding Base in process"
                 );
-                previous = Some(stopped);
+                previous = stopped;
             }
             _ => return Ok(completion),
         }
@@ -140,7 +153,7 @@ async fn wait_for_commit(controls: &BroadcasterStreamControls, started: Instant)
         }
     })
     .await
-    .context("Base replacement did not commit and become ready within the gap budget")??;
+    .context("Base replacement did not commit, export a covering snapshot and become ready within the gap budget")??;
     controls.service.finish_base_resync();
     info!(
         event = "tycho_base_resync_committed",
