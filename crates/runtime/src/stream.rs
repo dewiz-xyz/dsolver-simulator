@@ -1,3 +1,6 @@
+mod base_resync;
+pub(crate) use base_resync::supervise_base_raw_stream;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +18,7 @@ use tycho_simulation::{
 
 use crate::broadcaster::redis_publisher::current_time_ms;
 use crate::broadcaster::service::BroadcasterServiceState;
+use crate::broadcaster::state::TychoHeaderGap;
 use crate::chain_head::ChainHeadAgreement;
 use crate::config::MemoryConfig;
 use crate::memory::{maybe_log_memory_snapshot, maybe_purge_allocator};
@@ -45,6 +49,7 @@ pub enum StreamRestartReason {
     Stopped,
     InitialBootstrapTimeout,
     HeadMismatchTimeout,
+    HeaderGap,
 }
 
 impl StreamRestartReason {
@@ -59,6 +64,7 @@ impl StreamRestartReason {
             StreamRestartReason::Stopped => "stopped",
             StreamRestartReason::InitialBootstrapTimeout => "initial_bootstrap_timeout",
             StreamRestartReason::HeadMismatchTimeout => "head_mismatch_timeout",
+            StreamRestartReason::HeaderGap => "header_gap",
         }
     }
 }
@@ -503,9 +509,14 @@ async fn handle_broadcaster_raw_update(
     let applied = match service.apply_feed_message_with_progress(&update).await {
         Ok(applied) => applied,
         Err(error) => {
+            let reason = if error.is::<TychoHeaderGap>() && service.chain_id() == 8453 {
+                StreamRestartReason::HeaderGap
+            } else {
+                StreamRestartReason::Error
+            };
             let error = error.to_string();
             health.set_last_error(Some(error.clone())).await;
-            return Some(stream_exit(StreamRestartReason::Error, Some(error)));
+            return Some(stream_exit(reason, Some(error)));
         }
     };
 
@@ -773,6 +784,26 @@ where
         exit = &mut recovery => return RawStreamCompletion::Stream(exit).finish(&controls).await,
         result = build_stream() => result,
     };
+    let completion = tokio::select! {
+        biased;
+        result = run_raw_session(built_stream, health, cfg, &controls, pause_epoch) => result?,
+        exit = &mut recovery => RawStreamCompletion::Stream(exit),
+    };
+    completion.finish(&controls).await
+}
+
+type RawFeedItem = Result<FeedMessage<BlockHeader>, Box<dyn std::error::Error + Send + Sync>>;
+
+async fn run_raw_session<S>(
+    built_stream: anyhow::Result<(JoinHandle<()>, S)>,
+    health: Arc<StreamHealth>,
+    cfg: StreamSupervisorConfig,
+    controls: &BroadcasterStreamControls,
+    pause_epoch: u64,
+) -> anyhow::Result<RawStreamCompletion>
+where
+    S: futures::Stream<Item = RawFeedItem> + Unpin + Send,
+{
     let (mut lifecycle_task, stream) = match built_stream {
         Ok(built_stream) => {
             controls.service.mark_upstream_connected().await;
@@ -793,7 +824,7 @@ where
 
     let mut processing = Box::pin(process_broadcaster_raw_stream(
         stream,
-        Arc::clone(&health),
+        health,
         cfg,
         &controls.service,
         pause_epoch,
@@ -803,10 +834,9 @@ where
         biased;
         exit = &mut processing => RawStreamCompletion::Stream(exit),
         result = &mut lifecycle_task => RawStreamCompletion::LifecycleTask(result),
-        exit = &mut recovery => RawStreamCompletion::Stream(exit),
     };
     drop(processing);
-    completion.finish(&controls).await
+    Ok(completion)
 }
 
 async fn monitor_broadcaster_recovery(
@@ -980,7 +1010,7 @@ fn jittered_backoff_ms(base: Duration, jitter_pct: f64) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeMap, HashMap};
     use std::error::Error;
     use std::sync::{
@@ -2116,14 +2146,14 @@ mod tests {
         ]))
     }
 
-    fn test_recovery_config() -> BroadcasterRecoveryConfig {
+    pub(crate) fn test_recovery_config() -> BroadcasterRecoveryConfig {
         BroadcasterRecoveryConfig {
             initial_bootstrap_timeout: Duration::from_secs(120),
             head_mismatch_recovery_timeout: Duration::from_secs(60),
         }
     }
 
-    fn test_supervisor_config() -> StreamSupervisorConfig {
+    pub(crate) fn test_supervisor_config() -> StreamSupervisorConfig {
         StreamSupervisorConfig {
             initialization_timeout: Duration::from_secs(120),
             stream_stale: Duration::from_secs(120),

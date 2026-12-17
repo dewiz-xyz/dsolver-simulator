@@ -121,6 +121,9 @@ pub struct BroadcasterProtocols {
 
 pub use super::rfq_stream::build_rfq_stream;
 
+// Minimum allowed by tycho-client. The first snapshot of a fresh stream is unjittered.
+pub(crate) const BASE_SNAPSHOT_JITTER: Duration = Duration::from_secs(5);
+
 fn raw_base_builder(
     tycho_url: &str,
     api_key: &str,
@@ -148,6 +151,11 @@ fn raw_base_builder(
         ))
         .auth_key(Some(api_key.to_string()));
 
+    let builder = if chain == Chain::Base {
+        builder.snapshot_jitter(BASE_SNAPSHOT_JITTER)
+    } else {
+        builder
+    };
     (builder, tvl_filter)
 }
 

@@ -36,8 +36,8 @@ use crate::services::stream_builder::{
     build_broadcaster_raw_stream, build_rfq_stream, BroadcasterProtocols, RFQConfig,
 };
 use crate::stream::{
-    run_broadcaster_raw_stream_once, supervise_broadcaster_stream, BroadcasterRecoveryConfig,
-    BroadcasterStreamControls, StreamSupervisorConfig,
+    run_broadcaster_raw_stream_once, supervise_base_raw_stream, supervise_broadcaster_stream,
+    BroadcasterRecoveryConfig, BroadcasterStreamControls, StreamSupervisorConfig,
 };
 use simulator_core::broadcaster::{
     BroadcasterBackend, BroadcasterEnvelope, BroadcasterSnapshotSessionResponse,
@@ -724,24 +724,31 @@ fn spawn_broadcaster_stream_task(
 
     tokio::spawn(async move {
         info!("Starting broadcaster upstream supervisor...");
-        run_broadcaster_raw_stream_once(
-            move || async move {
-                build_broadcaster_raw_stream(
-                    &tycho_url,
-                    &api_key,
-                    tvl_threshold,
-                    tvl_keep_threshold,
-                    chain,
-                    &protocols,
-                )
+        let build = move || async move {
+            build_broadcaster_raw_stream(
+                &tycho_url,
+                &api_key,
+                tvl_threshold,
+                tvl_keep_threshold,
+                chain,
+                &protocols,
+            )
+            .await
+        };
+        let controls = BroadcasterStreamControls { service, stop };
+        if chain == tycho_simulation::tycho_common::models::Chain::Base {
+            supervise_base_raw_stream(build, health, supervisor_cfg, recovery_config, controls)
                 .await
-            },
-            health,
-            supervisor_cfg,
-            recovery_config,
-            BroadcasterStreamControls { service, stop },
-        )
-        .await
+        } else {
+            run_broadcaster_raw_stream_once(
+                build,
+                health,
+                supervisor_cfg,
+                recovery_config,
+                controls,
+            )
+            .await
+        }
     })
 }
 
