@@ -710,7 +710,7 @@ impl BroadcasterSnapshotCache {
         let guard = self.inner.read().await;
         let mut expected_protocols = guard.expected_protocols.clone();
         expected_protocols.extend(feed.sync_states.keys().cloned());
-        let has_gap = raw_message_has_header_gap(&guard.partitions, &message);
+        let has_gap = raw_message_has_header_gap(&guard.partitions, &message, self.chain_id == 1);
         let replacement = guard.replacement.clone();
         let next_recovery_id = guard.next_recovery_id;
 
@@ -1570,12 +1570,26 @@ fn project_vm_account(
 fn raw_message_has_header_gap(
     partitions: &BTreeMap<BroadcasterBackend, BroadcasterPartitionState>,
     update: &BroadcasterUpdateMessage,
+    detect_forward_skip: bool,
 ) -> bool {
     update.partitions.iter().any(|partition| {
         partition.messages.iter().any(|incoming| {
             find_raw_protocol_message(partitions, &incoming.protocol).is_some_and(|previous| {
-                raw_header_is_discontinuous(&previous.message.header, &incoming.message.header)
-                    && (!incoming.message.snapshots.states.is_empty()
+                let last = &previous.message.header;
+                let next = &incoming.message.header;
+                // On Ethereum an extractor with zero pools resumes before the
+                // snapshot-backed ones. Its first full block can already prove a
+                // skipped parent. Never wait another slot for a populated frame.
+                let skipped = detect_forward_skip
+                    && partition.backend == BroadcasterBackend::Native
+                    && !last.revert
+                    && !next.revert
+                    && last.partial_block_index.is_none()
+                    && next.partial_block_index.is_none()
+                    && next.number.saturating_sub(last.number) > 1;
+                raw_header_is_discontinuous(last, next)
+                    && (skipped
+                        || !incoming.message.snapshots.states.is_empty()
                         || !incoming.message.snapshots.vm_storage.is_empty())
             })
         })
@@ -1618,7 +1632,7 @@ fn validate_fresh_session(
         let header = &incoming.header;
         ensure!(
             !header.revert && header.partial_block_index.is_none(),
-            "partial or reverted block during Base resync for {protocol}"
+            "partial or reverted block during raw resync for {protocol}"
         );
         if let Some(previous) = find_raw_protocol_message(candidates, protocol) {
             let last = &previous.message.header;
@@ -1629,7 +1643,7 @@ fn validate_fresh_session(
                         .checked_add(1)
                         .context("header number overflow")?
                     && header.parent_hash == last.hash,
-                "nonconsecutive Base resync for {protocol}"
+                "nonconsecutive raw resync for {protocol}"
             );
         } else if incoming.snapshots.states.is_empty() && incoming.snapshots.vm_storage.is_empty() {
             // A fresh subscription to a protocol with zero tracked pools still
@@ -1641,7 +1655,7 @@ fn validate_fresh_session(
                     .states
                     .is_empty()
                     && old.message.snapshots.vm_storage.is_empty()),
-                "missing initial snapshot during Base resync for {protocol}"
+                "missing initial snapshot during raw resync for {protocol}"
             );
         }
     }
@@ -1657,7 +1671,7 @@ fn validate_fresh_session(
                 });
             ensure!(
                 actual.is_some_and(|head| head.number == header.number && head.hash == header.hash),
-                "missing ready block during Base resync for {protocol}"
+                "missing ready block during raw resync for {protocol}"
             );
         }
     }
@@ -1670,7 +1684,7 @@ fn apply_replacement_feed_message(
     feed: &FeedMessage<BlockHeader>,
 ) -> Result<()> {
     ensure!(
-        !raw_message_has_header_gap(candidates, update),
+        !raw_message_has_header_gap(candidates, update, false),
         "fresh Tycho replacement became discontinuous before it aligned"
     );
     validate_raw_update_message(candidates, update)?;

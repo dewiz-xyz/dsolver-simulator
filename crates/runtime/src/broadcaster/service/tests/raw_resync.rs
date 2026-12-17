@@ -16,7 +16,7 @@ use super::{
 };
 use crate::models::stream_health::StreamHealth;
 use crate::stream::{
-    supervise_base_raw_stream,
+    supervise_raw_stream,
     tests::{test_recovery_config, test_supervisor_config},
     BroadcasterStreamControls,
 };
@@ -31,7 +31,7 @@ fn head(number: u8) -> BlockIdentity {
 }
 
 fn snapshot(n: u8) -> FeedMessage<BlockHeader> {
-    // Ekubo's subscription was ready with zero tracked pools in all four censuses.
+    // One subscribed extractor tracks zero pools, as aero_basic did on Ethereum.
     let mut feed = raw_feed_for_protocols(u64::from(n), n, n - 1, &["uniswap_v2", "ekubo_v3"]);
     if let Some(message) = feed.state_msgs.get_mut("ekubo_v3") {
         message.snapshots = Snapshot::default();
@@ -39,7 +39,9 @@ fn snapshot(n: u8) -> FeedMessage<BlockHeader> {
     feed
 }
 
-async fn active_writer() -> Result<(
+async fn active_writer(
+    chain_id: u64,
+) -> Result<(
     BroadcasterServiceState,
     ServiceFakeRedisWriter,
     ChainHeadObserver,
@@ -48,7 +50,7 @@ async fn active_writer() -> Result<(
     let protocols = vec![ProtocolKind::UniswapV2, ProtocolKind::EkuboV3];
     let observer = ChainHeadObserver::ready_for_test(head(10));
     let mut config = publisher_config();
-    config.chain_id = 8453;
+    config.chain_id = chain_id;
     let publisher = Arc::new(
         BroadcasterRedisPublisher::new(config, Arc::new(writer.clone()))
             .with_required_protocols(protocols.clone(), Vec::new()),
@@ -58,7 +60,7 @@ async fn active_writer() -> Result<(
         .await?;
     let service = BroadcasterServiceState::with_lifecycle_gate(
         8_388_608,
-        BroadcasterSnapshotCache::new(8453, vec![BroadcasterBackend::Native]),
+        BroadcasterSnapshotCache::new(chain_id, vec![BroadcasterBackend::Native]),
         BroadcasterUpstreamState::default(),
         publisher,
         Arc::new(Mutex::new(())),
@@ -83,7 +85,7 @@ fn supervise(
     stop: CancellationToken,
 ) -> (Sessions, tokio::task::JoinHandle<Result<()>>) {
     let (tx, rx) = mpsc::unbounded_channel();
-    let task = tokio::spawn(supervise_base_raw_stream(
+    let task = tokio::spawn(supervise_raw_stream(
         move || async move {
             let (input, output) = mpsc::channel(4);
             tx.send(input)
@@ -118,7 +120,7 @@ async fn trigger_gap(sessions: &mut Sessions) -> Result<FeedSender> {
 
 #[tokio::test]
 async fn rebuilds_only_the_feed_and_rechecks_rpc_without_another_block() -> Result<()> {
-    let (service, writer, observer) = active_writer().await?;
+    let (service, writer, observer) = active_writer(8453).await?;
     let generation = writer.active_generation().await;
     let before = writer.appends().await.len();
     let stop = CancellationToken::new();
@@ -136,7 +138,7 @@ async fn rebuilds_only_the_feed_and_rechecks_rpc_without_another_block() -> Resu
         hash: head(14).hash,
     });
     assert!(!service.apply_feed_message(&snapshot(13)).await?);
-    service.recheck_base_reference().await?;
+    service.recheck_raw_reference().await?;
     assert_eq!(writer.appends().await.len(), before);
     assert_ne!(
         service.status_snapshot().await.readiness,
@@ -145,12 +147,12 @@ async fn rebuilds_only_the_feed_and_rechecks_rpc_without_another_block() -> Resu
     observer.observe_for_test(head(13));
     wait_for_committed_recovery(&service, 13, LIMIT).await?;
     timeout(LIMIT, async {
-        while service.base_resync_active.load(Ordering::Acquire) {
+        while service.raw_resync_active.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
         }
     })
     .await?;
-    assert!(service.base_resync_committed().await);
+    assert!(service.raw_resync_committed().await);
     observer.observe_for_test(head(14));
     fresh.send(Ok(snapshot(14))).await?;
     timeout(LIMIT, async {
@@ -182,7 +184,7 @@ async fn rebuilds_only_the_feed_and_rechecks_rpc_without_another_block() -> Resu
 
 #[tokio::test]
 async fn missing_protocol_and_second_gap_do_not_publish_or_start_another_session() -> Result<()> {
-    let (service, writer, observer) = active_writer().await?;
+    let (service, writer, observer) = active_writer(8453).await?;
     let before = writer.appends().await.len();
     let (mut sessions, task) = supervise(&service, CancellationToken::new());
     let fresh = trigger_gap(&mut sessions).await?;
@@ -205,9 +207,9 @@ async fn missing_protocol_and_second_gap_do_not_publish_or_start_another_session
 
 #[tokio::test]
 async fn rejects_an_empty_snapshot_for_a_previously_populated_protocol() -> Result<()> {
-    let (service, writer, observer) = active_writer().await?;
+    let (service, writer, observer) = active_writer(8453).await?;
     let before = writer.appends().await.len();
-    service.begin_base_resync().await?;
+    service.begin_raw_resync().await?;
     observer.observe_for_test(head(13));
     let mut empty = snapshot(13);
     for msg in empty.state_msgs.values_mut() {
@@ -220,7 +222,7 @@ async fn rejects_an_empty_snapshot_for_a_previously_populated_protocol() -> Resu
 
 #[tokio::test]
 async fn lease_loss_prevents_opening_the_replacement_session() -> Result<()> {
-    let (service, writer, _) = active_writer().await?;
+    let (service, writer, _) = active_writer(8453).await?;
     writer.expire_active_writer().await;
     let (mut sessions, task) = supervise(&service, CancellationToken::new());
     let input = timeout(LIMIT, sessions.recv())
@@ -234,7 +236,7 @@ async fn lease_loss_prevents_opening_the_replacement_session() -> Result<()> {
 
 #[tokio::test]
 async fn silent_replacement_exhausts_the_budget_instead_of_looping() -> Result<()> {
-    let (service, writer, _) = active_writer().await?;
+    let (service, writer, _) = active_writer(8453).await?;
     let before = writer.appends().await.len();
     let (mut sessions, task) = supervise(&service, CancellationToken::new());
     let _fresh = trigger_gap(&mut sessions).await?;
@@ -244,6 +246,137 @@ async fn silent_replacement_exhausts_the_budget_instead_of_looping() -> Result<(
         .await??
         .err()
         .ok_or_else(|| anyhow!("expected timeout"))?;
+    assert!(err.to_string().contains("gap budget"));
+    assert!(sessions.try_recv().is_err());
+    assert_eq!(writer.appends().await.len(), before);
+    Ok(())
+}
+
+// A zero-pool extractor may be the only one to return before the other
+// synchronizers finish their jittered snapshots. Its header still matters.
+fn empty_extractor(number: u8) -> FeedMessage<BlockHeader> {
+    let mut feed = snapshot(number);
+    feed.state_msgs.remove("uniswap_v2");
+    feed.sync_states.remove("uniswap_v2");
+    feed
+}
+
+#[tokio::test]
+async fn ethereum_empty_extractor_skip_starts_a_fenced_rebuild() -> Result<()> {
+    let (service, writer, observer) = active_writer(1).await?;
+    let generation = writer.active_generation().await;
+    let before = writer.appends().await.len();
+    let stop = CancellationToken::new();
+    let (mut sessions, task) = supervise(&service, stop.clone());
+    let old = timeout(LIMIT, sessions.recv())
+        .await?
+        .ok_or_else(|| anyhow!("missing first session"))?;
+    observer.observe_for_test(head(12));
+    old.send(Ok(empty_extractor(12))).await?;
+    let fresh = timeout(LIMIT, sessions.recv())
+        .await?
+        .ok_or_else(|| anyhow!("missing replacement"))?;
+    assert!(old.is_closed());
+    assert_eq!(writer.appends().await.len(), before);
+    assert!(service.create_snapshot_session(LIMIT).await?.is_none());
+    observer.observe_for_test(head(13));
+    fresh.send(Ok(snapshot(13))).await?;
+    wait_for_committed_recovery(&service, 13, LIMIT).await?;
+    timeout(LIMIT, async {
+        while service.raw_resync_active.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(service.create_snapshot_session(LIMIT).await?.is_some());
+    assert_eq!(writer.active_generation().await, generation);
+    assert_eq!(
+        writer
+            .appends()
+            .await
+            .iter()
+            .skip(before)
+            .filter(|entry| entry.kind == BroadcasterMessageKind::RecoveryCommit)
+            .count(),
+        1
+    );
+    stop.cancel();
+    timeout(LIMIT, task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ethereum_consecutive_block_keeps_the_current_session() -> Result<()> {
+    let (service, writer, observer) = active_writer(1).await?;
+    let before = writer.appends().await.len();
+    let stop = CancellationToken::new();
+    let (mut sessions, task) = supervise(&service, stop.clone());
+    let original = timeout(LIMIT, sessions.recv())
+        .await?
+        .ok_or_else(|| anyhow!("missing session"))?;
+    observer.observe_for_test(head(11));
+    let mut delta = snapshot(11);
+    for message in delta.state_msgs.values_mut() {
+        message.snapshots = Snapshot::default();
+    }
+    original.send(Ok(delta)).await?;
+    timeout(LIMIT, async {
+        while service.upstream.last_native_block().await != Some(11) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(!original.is_closed());
+    assert!(sessions.try_recv().is_err());
+    assert_eq!(
+        writer
+            .appends()
+            .await
+            .iter()
+            .skip(before)
+            .map(|e| e.kind)
+            .collect::<Vec<_>>(),
+        [BroadcasterMessageKind::Update]
+    );
+    stop.cancel();
+    timeout(LIMIT, task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn forward_skip_detection_excludes_reverts_partial_blocks_and_base() -> Result<()> {
+    let (ethereum, _, _) = active_writer(1).await?;
+    let (base, _, _) = active_writer(8453).await?;
+    let gap = empty_extractor(12);
+    assert!(base.cache.stage_feed_message(&gap).await.is_ok());
+    let mut revert = gap.clone();
+    for m in revert.state_msgs.values_mut() {
+        m.header.revert = true;
+    }
+    assert!(ethereum.cache.stage_feed_message(&revert).await.is_ok());
+    let mut partial = gap;
+    for m in partial.state_msgs.values_mut() {
+        m.header.partial_block_index = Some(0);
+    }
+    assert!(ethereum.cache.stage_feed_message(&partial).await.is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ethereum_allows_more_than_twenty_seconds_but_stops_at_thirty() -> Result<()> {
+    let (service, writer, _) = active_writer(1).await?;
+    let before = writer.appends().await.len();
+    let (mut sessions, task) = supervise(&service, CancellationToken::new());
+    let _fresh = trigger_gap(&mut sessions).await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(29)).await;
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let err = timeout(LIMIT, task)
+        .await??
+        .err()
+        .ok_or_else(|| anyhow!("missing Ethereum timeout"))?;
     assert!(err.to_string().contains("gap budget"));
     assert!(sessions.try_recv().is_err());
     assert_eq!(writer.appends().await.len(), before);

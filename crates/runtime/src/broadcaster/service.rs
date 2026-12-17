@@ -420,7 +420,7 @@ pub struct BroadcasterServiceState {
     snapshot_artifact: Arc<RwLock<Option<Arc<BroadcasterSnapshotArtifact>>>>,
     snapshot_boundary_retention: Arc<Mutex<Option<CachedSnapshotBoundaryRetention>>>,
     snapshot_refresh_active: Arc<AtomicBool>,
-    base_resync_active: Arc<AtomicBool>,
+    raw_resync_active: Arc<AtomicBool>,
     revert_refresh: Arc<RevertRefresh>,
     recovery_publication: Arc<Mutex<RecoveryPublicationState>>,
     recovery_workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -481,7 +481,7 @@ impl BroadcasterServiceState {
             snapshot_artifact: Arc::new(RwLock::new(None)),
             snapshot_boundary_retention: Arc::new(Mutex::new(None)),
             snapshot_refresh_active: Arc::new(AtomicBool::new(false)),
-            base_resync_active: Arc::new(AtomicBool::new(false)),
+            raw_resync_active: Arc::new(AtomicBool::new(false)),
             revert_refresh: Arc::default(),
             recovery_publication: Arc::new(Mutex::new(RecoveryPublicationState::default())),
             recovery_workers: Arc::new(Mutex::new(Vec::new())),
@@ -622,23 +622,23 @@ impl BroadcasterServiceState {
 
     // The caller owns the raw stream. Never turn a passive warmup, writer
     // handoff, or an in-flight recovery failure into a second publication.
-    pub(crate) async fn begin_base_resync(&self) -> Result<()> {
+    pub(crate) async fn begin_raw_resync(&self) -> Result<()> {
         let _gate = self.lifecycle_gate.lock().await;
         anyhow::ensure!(
-            self.chain_id() == 8453
+            crate::broadcaster::resync::RawResyncPolicy::for_chain(self.chain_id()).is_some()
                 && self.initial_bootstrap_is_complete()
                 && !self.required_protocols.is_empty()
                 && self.snapshot_artifact.read().await.is_some()
                 && !self.redis_publisher.feeds_are_paused()
                 && self.publisher_mode().await == BroadcasterRedisPublisherMode::Active
                 && self.recovery_publication.lock().await.phase == RecoveryPublicationPhase::Idle,
-            "Base resync requires a bootstrapped active writer with no recovery in flight"
+            "Raw resync requires a bootstrapped active writer with no recovery in flight"
         );
         let observer = self
             .chain_head_observer
             .clone()
-            .context("missing Base RPC observer")?;
-        self.base_resync_active.store(true, Ordering::Release);
+            .context("missing chain RPC observer")?;
+        self.raw_resync_active.store(true, Ordering::Release);
         self.upstream.mark_disconnected("header_gap", None).await;
         self.cache
             .begin_verified_replacement(observer, self.required_protocols.clone())
@@ -646,12 +646,12 @@ impl BroadcasterServiceState {
         self.redis_publisher.verify_active_writer().await
     }
 
-    pub(crate) async fn recheck_base_reference(&self) -> Result<()> {
+    pub(crate) async fn recheck_raw_reference(&self) -> Result<()> {
         let _gate = self.lifecycle_gate.lock().await;
         anyhow::ensure!(
             !self.redis_publisher.feeds_are_paused()
                 && self.publisher_mode().await == BroadcasterRedisPublisherMode::Active,
-            "Base writer lost authority during resync"
+            "Raw writer lost authority during resync"
         );
         if let Some(source) = self.cache.confirm_waiting_replacement().await {
             self.start_recovery_publication(source).await;
@@ -659,15 +659,15 @@ impl BroadcasterServiceState {
         Ok(())
     }
 
-    pub(crate) async fn base_resync_committed(&self) -> bool {
+    pub(crate) async fn raw_resync_committed(&self) -> bool {
         let status = self.status_snapshot().await;
         status.readiness == BroadcasterReadiness::Ready
             && status.recovery.last_outcome == Some("committed")
             && self.publisher_mode().await == BroadcasterRedisPublisherMode::Active
     }
 
-    pub(crate) fn finish_base_resync(&self) {
-        self.base_resync_active.store(false, Ordering::Release);
+    pub(crate) fn finish_raw_resync(&self) {
+        self.raw_resync_active.store(false, Ordering::Release);
     }
 
     pub async fn mark_stream_disconnected(
@@ -733,7 +733,7 @@ impl BroadcasterServiceState {
         // Close promotion here instead of waiting for main to get the feed error, so an
         // attempt that finishes in that gap can't promote a writer that's about to exit.
         self.redis_publisher.begin_shutdown();
-        if self.base_resync_active.load(Ordering::Acquire) {
+        if self.raw_resync_active.load(Ordering::Acquire) {
             self.cancel_recovery_publication().await;
         }
         // Fatal feed paths must reach main before the process shutdown deadline can start.
@@ -1234,7 +1234,7 @@ impl BroadcasterServiceState {
         let _gate = self.lifecycle_gate.lock().await;
         let staged = self
             .cache
-            .stage_session_update(feed, self.base_resync_active.load(Ordering::Acquire))
+            .stage_session_update(feed, self.raw_resync_active.load(Ordering::Acquire))
             .await?;
         let publishes_update = staged.publishes_update();
         let native_progress = (!staged.has_replacement_ready())
@@ -1904,7 +1904,7 @@ impl BroadcasterServiceState {
     }
 
     pub async fn broadcast_heartbeat(&self) -> Result<()> {
-        if self.base_resync_active.load(Ordering::Acquire)
+        if self.raw_resync_active.load(Ordering::Acquire)
             || self.recovery_is_active().await
             || self.redis_publisher.recovery_gate_is_open().await
         {
@@ -1947,7 +1947,7 @@ impl BroadcasterServiceState {
         ensure_shared_lifecycle(services, "combined broadcaster snapshot session")?;
         if services
             .iter()
-            .any(|service| service.base_resync_active.load(Ordering::Acquire))
+            .any(|service| service.raw_resync_active.load(Ordering::Acquire))
         {
             return Ok(None);
         }
@@ -2937,7 +2937,7 @@ fn ensure_shared_lifecycle(services: &[BroadcasterServiceState], context: &str) 
 
 #[cfg(test)]
 mod tests {
-    mod base_resync;
+    mod raw_resync;
     use std::collections::{BTreeMap, HashMap};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
