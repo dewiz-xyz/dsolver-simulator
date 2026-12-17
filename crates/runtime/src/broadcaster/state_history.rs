@@ -10,7 +10,7 @@ use state_history::{
     CheckpointObjectStore, DeltaBackendCursor, DeltaEntry, NoBaseFee, StateHistoryStore,
     StateHistoryWriter, WriterConfig, WriterHandle,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +23,7 @@ pub use state_history::{StreamPosition, WriterStatus};
 
 pub struct StateHistoryRuntime {
     pub handle: WriterHandle,
+    pub(super) head_changed: Arc<Notify>,
     tokens: Arc<TokenStore>,
     token_s3_prefix: String,
     book_observations: Mutex<BookObservations>,
@@ -136,6 +137,7 @@ impl StateHistoryRuntime {
         let (boundary_requests, boundary_request_receiver) = mpsc::unbounded_channel();
         Self {
             handle,
+            head_changed: Arc::default(),
             tokens,
             token_s3_prefix,
             book_observations: Mutex::new(BookObservations::default()),
@@ -166,7 +168,14 @@ impl StateHistoryRuntime {
         *lock(&self.book_observations)
     }
 
-    pub(crate) fn observe_book_update(&self, update: &StateHistoryUpdateProjection) {
+    pub(crate) fn observe_update(&self, update: &StateHistoryUpdateProjection) {
+        if update
+            .backends
+            .iter()
+            .any(|cursor| cursor.block_number.is_some())
+        {
+            self.head_changed.notify_one();
+        }
         let mut high_water = lock(&self.book_observations);
         for cursor in &update.backends {
             if let Some(observed) = cursor.observed_at_ms {

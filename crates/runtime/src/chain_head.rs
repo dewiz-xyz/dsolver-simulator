@@ -6,6 +6,7 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_provider::{Provider, RootProvider};
 use alloy_transport::{TransportError, TransportErrorKind};
 use simulator_core::broadcaster::BlockIdentity;
+use tokio::sync::Notify;
 use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
@@ -26,6 +27,7 @@ pub struct ChainHeadConfig {
 pub struct ChainHeadObserver {
     config: ChainHeadConfig,
     state: Arc<RwLock<ObserverState>>,
+    on_observation: Option<Arc<Notify>>,
 }
 
 #[derive(Default, Debug)]
@@ -109,7 +111,13 @@ impl ChainHeadObserver {
         Self {
             config,
             state: Arc::new(RwLock::new(ObserverState::default())),
+            on_observation: None,
         }
+    }
+
+    pub(crate) fn with_observation_signal(mut self, signal: Arc<Notify>) -> Self {
+        self.on_observation = Some(signal);
+        self
     }
 
     pub fn snapshot(&self) -> ChainHeadSnapshot {
@@ -256,6 +264,10 @@ impl ChainHeadObserver {
             request_started_at,
         });
         state.last_error = None;
+        drop(state);
+        if let Some(signal) = &self.on_observation {
+            signal.notify_one();
+        }
         recovered
     }
 

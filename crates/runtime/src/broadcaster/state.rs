@@ -983,13 +983,15 @@ impl BroadcasterSnapshotCache {
             .configured_backends
             .iter()
             .map(|backend| {
-                let status = guard.partitions.get(backend).cloned().unwrap_or_default();
+                let partition = guard.partitions.get(backend);
                 (
                     *backend,
                     BroadcasterBackendStatus {
-                        block_number: status.block_number,
-                        pool_count: status.entry_count(),
-                        sync_statuses: status.sync_statuses,
+                        block_number: partition.and_then(|state| state.block_number),
+                        pool_count: partition.map_or(0, BroadcasterPartitionState::entry_count),
+                        sync_statuses: partition
+                            .map(|state| state.sync_statuses.clone())
+                            .unwrap_or_default(),
                         complete_head: None,
                         published_head: None,
                         head_agreement: None,

@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use futures::future::select_all;
 use tokio::task::JoinHandle;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{info, warn};
 use tycho_simulation::utils::load_all_tokens;
 
@@ -14,7 +14,7 @@ use crate::broadcaster::redis_publisher::{
     BroadcasterRedisPublisherStatus, TokioRedisStreamWriter,
 };
 use crate::broadcaster::service::{
-    BroadcasterServiceState, SnapshotBoundaryRetention, SnapshotSessionError,
+    BroadcasterServiceState, CheckpointOutcome, SnapshotBoundaryRetention, SnapshotSessionError,
 };
 use crate::broadcaster::state::{
     BroadcasterReadiness, BroadcasterSnapshotCache, BroadcasterStatusSnapshot,
@@ -44,7 +44,7 @@ use simulator_core::broadcaster::{
     BroadcasterTokenDto, BroadcasterTokenLookupResponse, BroadcasterTokenSnapshotResponse,
 };
 use simulator_replay::RETAINED_TOKEN_QUALITY_V1;
-use state_history::{CheckpointKind, StreamPosition};
+use state_history::StreamPosition;
 use tokio_util::sync::CancellationToken;
 use tycho_simulation::tycho_common::Bytes;
 
@@ -393,6 +393,12 @@ pub async fn build_broadcaster_service() -> Result<BroadcasterServiceParts> {
             config.chain_profile.chain_head_observation_max_age_secs,
         ),
     });
+    let chain_head_observer = match &state_history {
+        Some(history) => {
+            chain_head_observer.with_observation_signal(Arc::clone(&history.head_changed))
+        }
+        None => chain_head_observer,
+    };
     let raw_service = BroadcasterServiceState::with_lifecycle_gate_and_recovery_backoff(
         config.tuning.snapshot_max_payload_bytes,
         raw_cache,
@@ -970,10 +976,9 @@ fn spawn_promotion_task(
                 generation: boundary.generation,
                 message_seq: boundary.exclusive_message_seq,
             };
-            let checkpoint = BroadcasterServiceState::capture_state_history_checkpoint(
+            let checkpoint = BroadcasterServiceState::capture_boundary_checkpoint(
                 &services,
-                CheckpointKind::Boundary,
-                Some(position),
+                position,
                 requested_block_number,
                 requested_book_observations,
             )
@@ -1043,7 +1048,7 @@ fn start_state_history_checkpoint_task(
     Ok(())
 }
 
-fn spawn_state_history_checkpoint_task(
+pub(super) fn spawn_state_history_checkpoint_task(
     services: Vec<BroadcasterServiceState>,
     state_history: Arc<StateHistoryRuntime>,
     poll_interval: Duration,
@@ -1052,70 +1057,78 @@ fn spawn_state_history_checkpoint_task(
     let cancellation = CancellationToken::new();
     let task_cancellation = cancellation.clone();
     let mut boundary_requests = state_history.take_boundary_request_receiver()?;
+    let head_changed = Arc::clone(&state_history.head_changed);
     let join = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(poll_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last_completed = None;
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut last_enqueued = None;
+        let mut waiting_for_head = false;
         let mut retry_delay = Duration::from_secs(30);
         let mut retry_after = None;
         loop {
-            tokio::select! {
+            let scheduled_poll = tokio::select! {
+                biased;
                 () = task_cancellation.cancelled() => break,
                 request = boundary_requests.recv() => {
                     let Some(request) = request else {
                         break;
                     };
-                    let result = BroadcasterServiceState::capture_state_history_checkpoint(
+                    let result = BroadcasterServiceState::capture_boundary_checkpoint(
                         &services,
-                        CheckpointKind::Boundary,
-                        Some(request.position),
+                        request.position,
                         request.complete_native_block,
                         request.book_observations,
                     )
                     .await;
                     StateHistoryRuntime::respond_to_boundary_request(request, result);
+                    continue;
                 }
-                _ = ticker.tick() => {
-                    if retry_after.is_some_and(|deadline| tokio::time::Instant::now() < deadline) {
-                        continue;
+                _ = ticker.tick() => true,
+                // Polls can repeatedly land just before the RPC observer or the feed catches up.
+                () = head_changed.notified(), if waiting_for_head => false,
+            };
+            if retry_after.is_some_and(|deadline| Instant::now() < deadline) {
+                continue;
+            }
+            waiting_for_head = false;
+            match BroadcasterServiceState::capture_interval_checkpoint(
+                &services,
+                last_enqueued,
+                block_interval,
+            )
+            .await
+            {
+                Ok(CheckpointOutcome::Skipped) => {}
+                Ok(CheckpointOutcome::Deferred {
+                    block_number,
+                    reason,
+                    retry_on_head_change,
+                }) => {
+                    waiting_for_head = retry_on_head_change;
+                    if scheduled_poll || !retry_on_head_change {
+                        info!(
+                            event = "state_history_interval_checkpoint_deferred",
+                            reason,
+                            block_number,
+                            last_enqueued,
+                            "State history interval checkpoint deferred"
+                        );
                     }
-                    let Some(current) =
-                        BroadcasterServiceState::state_history_aligned_head(&services).await
-                    else {
-                        continue;
-                    };
-                    if last_completed
-                        .is_some_and(|last| current.saturating_sub(last) < block_interval)
-                    {
-                        continue;
-                    }
-                    match BroadcasterServiceState::capture_state_history_checkpoint(
-                        &services,
-                        CheckpointKind::Interval,
-                        None,
-                        None,
-                        Default::default(),
-                    )
-                    .await
-                    {
-                        Ok(Some(completed)) => {
-                            last_completed = Some(completed);
-                            retry_delay = Duration::from_secs(30);
-                            retry_after = None;
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            warn!(
-                                event = "state_history_interval_checkpoint_failed",
-                                %error,
-                                retry_delay_secs = retry_delay.as_secs(),
-                                "State history interval checkpoint failed"
-                            );
-                            retry_after = Some(tokio::time::Instant::now() + retry_delay);
-                            retry_delay =
-                                retry_delay.saturating_mul(2).min(Duration::from_secs(600));
-                        }
-                    }
+                }
+                Ok(CheckpointOutcome::Enqueued(block)) => {
+                    last_enqueued = Some(block);
+                    retry_delay = Duration::from_secs(30);
+                    retry_after = None;
+                }
+                Err(error) => {
+                    warn!(
+                        event = "state_history_interval_checkpoint_failed",
+                        %error,
+                        retry_delay_secs = retry_delay.as_secs(),
+                        "State history interval checkpoint failed"
+                    );
+                    retry_after = Some(Instant::now() + retry_delay);
+                    retry_delay = retry_delay.saturating_mul(2).min(Duration::from_secs(600));
                 }
             }
         }

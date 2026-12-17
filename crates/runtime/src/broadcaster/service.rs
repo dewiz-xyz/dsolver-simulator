@@ -877,39 +877,98 @@ impl BroadcasterServiceState {
         }
     }
 
+    pub(super) async fn capture_boundary_checkpoint(
+        services: &[Self],
+        position: StreamPosition,
+        block_number: Option<u64>,
+        book_observations: BookObservations,
+    ) -> Result<Option<u64>> {
+        let boundary = BoundaryCheckpointCursor {
+            position,
+            block_number,
+            book_observations,
+        };
+        match Self::capture_state_history_checkpoint(services, CheckpointTarget::Boundary(boundary))
+            .await?
+        {
+            CheckpointOutcome::Enqueued(block) => Ok(Some(block)),
+            CheckpointOutcome::Skipped | CheckpointOutcome::Deferred { .. } => Ok(None),
+        }
+    }
+
+    pub(super) async fn capture_interval_checkpoint(
+        services: &[Self],
+        last_enqueued: Option<u64>,
+        block_interval: u64,
+    ) -> Result<CheckpointOutcome> {
+        let target = CheckpointTarget::Interval {
+            last_enqueued,
+            block_interval,
+        };
+        Self::capture_state_history_checkpoint(services, target).await
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "capture and revalidation stay in one flow"
     )]
-    pub(crate) async fn capture_state_history_checkpoint(
+    async fn capture_state_history_checkpoint(
         services: &[Self],
-        kind: CheckpointKind,
-        position: Option<StreamPosition>,
-        requested_block_number: Option<u64>,
-        requested_book_observations: BookObservations,
-    ) -> Result<Option<u64>> {
+        target: CheckpointTarget,
+    ) -> Result<CheckpointOutcome> {
         anyhow::ensure!(
             !services.is_empty(),
             "state history checkpoint requires at least one service"
         );
         ensure_shared_lifecycle(services, "state history checkpoint")?;
         let Some(state_history) = services[0].redis_publisher.state_history() else {
-            return Ok(None);
+            return Ok(CheckpointOutcome::Skipped);
         };
 
         let gate = services[0].lifecycle_gate.lock().await;
         if services[0].redis_publisher.mode().await != BroadcasterRedisPublisherMode::Active {
-            return Ok(None);
+            return Ok(CheckpointOutcome::Skipped);
+        }
+        let heads = state_history_backend_heads(services).await;
+        let Some((lowest_block, block_number)) = onchain_block_bounds(&heads) else {
+            return Ok(CheckpointOutcome::Skipped);
+        };
+        let (kind, requested) = match target {
+            CheckpointTarget::Boundary(cursor) => (CheckpointKind::Boundary, Some(cursor)),
+            CheckpointTarget::Interval {
+                last_enqueued,
+                block_interval,
+            } => {
+                if last_enqueued
+                    .is_some_and(|last| block_number.saturating_sub(last) < block_interval)
+                {
+                    return Ok(CheckpointOutcome::Skipped);
+                }
+                (CheckpointKind::Interval, None)
+            }
+        };
+        // The first backend to reach a due block starts the wait. All must agree to pin it.
+        if lowest_block != block_number {
+            return Ok(CheckpointOutcome::Deferred {
+                block_number,
+                reason: "backend_skew",
+                retry_on_head_change: true,
+            });
         }
         for service in services {
-            if service.status_snapshot().await.readiness != BroadcasterReadiness::Ready {
-                return Ok(None);
+            let readiness = service.status_snapshot().await.readiness;
+            if readiness != BroadcasterReadiness::Ready {
+                return Ok(CheckpointOutcome::Deferred {
+                    block_number,
+                    reason: readiness.as_str(),
+                    retry_on_head_change: matches!(
+                        readiness,
+                        BroadcasterReadiness::ChainHeadMismatch
+                            | BroadcasterReadiness::ChainHeadUnavailable
+                    ),
+                });
             }
         }
-
-        let Some(block_number) = state_history_aligned_backend_head(services).await else {
-            return Ok(None);
-        };
 
         let publisher = services[0].redis_publisher.status_snapshot().await;
         let boundary = publisher
@@ -919,8 +978,11 @@ impl BroadcasterServiceState {
             generation: boundary.generation,
             message_seq: boundary.exclusive_message_seq,
         };
-        if position.is_some_and(|requested| requested.generation != capture_position.generation) {
-            return Ok(None);
+        if requested
+            .as_ref()
+            .is_some_and(|cursor| cursor.position.generation != capture_position.generation)
+        {
+            return Ok(CheckpointOutcome::Skipped);
         }
         let chain_id = services[0].cache.chain_id();
         let mut captured = Vec::with_capacity(services.len());
@@ -975,7 +1037,11 @@ impl BroadcasterServiceState {
             services_ready,
             (export, token_catalog),
         ) else {
-            return Ok(None);
+            return Ok(CheckpointOutcome::Deferred {
+                block_number,
+                reason: "capture_invalidated",
+                retry_on_head_change: false,
+            });
         };
         drop(gate);
 
@@ -997,18 +1063,14 @@ impl BroadcasterServiceState {
         record_boundary_slip_gap_if_any(
             &state_history.handle,
             chain_id,
-            position.map(|position| BoundaryCheckpointCursor {
-                position,
-                block_number: requested_block_number,
-                book_observations: requested_book_observations,
-            }),
+            requested,
             BoundaryCheckpointCursor {
                 position: capture_position,
                 block_number: Some(block_number),
                 book_observations,
             },
         );
-        Ok(Some(block_number))
+        Ok(CheckpointOutcome::Enqueued(block_number))
     }
 
     pub(crate) async fn state_history_aligned_head(services: &[Self]) -> Option<u64> {
@@ -1022,7 +1084,7 @@ impl BroadcasterServiceState {
                 return None;
             }
         }
-        state_history_aligned_backend_head(services).await
+        aligned_onchain_head(&state_history_backend_heads(services).await)
     }
 
     pub(crate) async fn publisher_mode(&self) -> BroadcasterRedisPublisherMode {
@@ -2305,6 +2367,25 @@ fn retain_current_checkpoint_capture<T>(
         .then_some(capture)
 }
 
+enum CheckpointTarget {
+    Boundary(BoundaryCheckpointCursor),
+    Interval {
+        last_enqueued: Option<u64>,
+        block_interval: u64,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CheckpointOutcome {
+    Enqueued(u64),
+    Deferred {
+        block_number: u64,
+        reason: &'static str,
+        retry_on_head_change: bool,
+    },
+    Skipped,
+}
+
 struct BoundaryCheckpointCursor {
     position: StreamPosition,
     block_number: Option<u64>,
@@ -2345,16 +2426,18 @@ fn record_boundary_slip_gap_if_any(
     );
 }
 
-async fn state_history_aligned_backend_head(services: &[BroadcasterServiceState]) -> Option<u64> {
+async fn state_history_backend_heads(
+    services: &[BroadcasterServiceState],
+) -> Vec<BroadcasterBackendHead> {
     let mut heads = Vec::new();
     for service in services {
         heads.extend(service.cache.backend_heads().await);
     }
-    aligned_onchain_head(&heads)
+    heads
 }
 
-fn aligned_onchain_head(heads: &[BroadcasterBackendHead]) -> Option<u64> {
-    let mut blocks = heads
+fn onchain_block_bounds(heads: &[BroadcasterBackendHead]) -> Option<(u64, u64)> {
+    let blocks = heads
         .iter()
         .filter(|head| {
             matches!(
@@ -2363,8 +2446,12 @@ fn aligned_onchain_head(heads: &[BroadcasterBackendHead]) -> Option<u64> {
             )
         })
         .map(|head| head.block_number);
-    let block = blocks.next()?;
-    if blocks.any(|other| other != block) {
+    Some((blocks.clone().min()?, blocks.max()?))
+}
+
+fn aligned_onchain_head(heads: &[BroadcasterBackendHead]) -> Option<u64> {
+    let (lowest, block) = onchain_block_bounds(heads)?;
+    if lowest != block {
         warn!(
             event = "state_history_checkpoint_skipped",
             reason = "backend_skew",
@@ -2876,8 +2963,9 @@ mod tests {
 
     use anyhow::{anyhow, Result};
     use num_bigint::BigUint;
+    use state_history::CapturedState;
     use tokio::sync::{oneshot, Mutex};
-    use tokio::time::{timeout, Duration};
+    use tokio::time::{sleep, timeout, Duration};
     use tycho_simulation::tycho_common::dto::ProtocolStateDelta;
     use tycho_simulation::tycho_common::simulation::errors::{SimulationError, TransitionError};
     use tycho_simulation::{
@@ -2896,8 +2984,10 @@ mod tests {
 
     use super::{
         checkpoint_world_matches, retain_current_checkpoint_capture, BroadcasterServiceState,
-        BroadcasterSnapshotSessionRegistry, RecoveryPublicationPhase, SnapshotSessionError,
+        BroadcasterSnapshotSessionRegistry, CheckpointOutcome, RecoveryPublicationPhase,
+        SnapshotSessionError,
     };
+    use crate::broadcaster::app::spawn_state_history_checkpoint_task;
     use crate::broadcaster::redis_publisher::{
         BroadcasterDeploymentPhase, BroadcasterRedisPublisher, BroadcasterRedisPublisherConfig,
         BroadcasterRedisPublisherMode, RedisStreamWriter,
@@ -3902,10 +3992,9 @@ mod tests {
                 return;
             };
             let _ = position_sender.send(request.position);
-            let result = BroadcasterServiceState::capture_state_history_checkpoint(
+            let result = BroadcasterServiceState::capture_boundary_checkpoint(
                 std::slice::from_ref(&checkpoint_service),
-                state_history::CheckpointKind::Boundary,
-                Some(request.position),
+                request.position,
                 request.complete_native_block,
                 request.book_observations,
             )
@@ -4043,6 +4132,135 @@ mod tests {
         Ok(())
     }
 
+    fn aligned_feed(number: u8) -> FeedMessage<BlockHeader> {
+        raw_feed_for_protocols(
+            u64::from(number),
+            number,
+            number - 1,
+            &["uniswap_v2", "vm:balancer_v2"],
+        )
+    }
+
+    async fn checkpoint_service_with_observer(
+        history: &Arc<StateHistoryRuntime>,
+    ) -> Result<(BroadcasterServiceState, ChainHeadObserver)> {
+        let native = vec![ProtocolKind::UniswapV2];
+        let vm = vec![ProtocolKind::BalancerV2];
+        let backends = [BroadcasterBackend::Native, BroadcasterBackend::Vm];
+        let publisher = Arc::new(
+            BroadcasterRedisPublisher::new(
+                publisher_config(),
+                Arc::new(ServiceFakeRedisWriter::default()),
+            )
+            .with_required_protocols(native.clone(), vm.clone())
+            .with_state_history(Arc::clone(history)),
+        );
+        publisher
+            .promote(base_heads(backends), "test_active")
+            .await?;
+        let observer = ChainHeadObserver::ready_for_test(block(10))
+            .with_observation_signal(Arc::clone(&history.head_changed));
+        let service = BroadcasterServiceState::with_lifecycle_gate(
+            8_388_608,
+            BroadcasterSnapshotCache::new(1, backends.to_vec()),
+            BroadcasterUpstreamState::default(),
+            publisher,
+            Arc::new(Mutex::new(())),
+        )
+        .with_chain_head_observer(observer.clone(), native, vm);
+        service.mark_upstream_connected().await;
+        service.apply_feed_message(&aligned_feed(10)).await?;
+        BroadcasterServiceState::run_snapshot_export_preflight(std::slice::from_ref(&service))
+            .await?;
+        Ok((service, observer))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interval_checkpoint_catches_matching_heads_between_polls() -> Result<()> {
+        let (history, probe) = test_state_history_runtime(16);
+        let (service, observer) = checkpoint_service_with_observer(&history).await?;
+        let poll = Duration::from_secs(30);
+        spawn_state_history_checkpoint_task(vec![service.clone()], Arc::clone(&history), poll, 2)?;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(probe.checkpoints().len(), 1);
+
+        service.apply_feed_message(&aligned_feed(11)).await?;
+        observer.observe_for_test(block(11));
+        sleep(poll).await;
+        assert_eq!(probe.checkpoints().len(), 1, "block 11 is too early");
+
+        service.apply_feed_message(&aligned_feed(12)).await?;
+        sleep(poll).await;
+        assert_eq!(probe.checkpoints().len(), 1, "the observer is behind");
+        observer.observe_for_test(BlockIdentity {
+            number: 12,
+            hash: Bytes::from([99; 32]),
+        });
+        sleep(poll).await;
+        assert_eq!(probe.checkpoints().len(), 1, "same height, different hash");
+        observer.observe_for_test(block(12));
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(probe.checkpoints().len(), 2, "the observer caught up");
+
+        service.apply_feed_message(&aligned_feed(13)).await?;
+        service.apply_feed_message(&aligned_feed(14)).await?;
+        observer.observe_for_test(block(14));
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(probe.checkpoints().len(), 2, "the previous wait ended");
+        observer.observe_for_test(block(15));
+        sleep(poll).await;
+        assert_eq!(probe.checkpoints().len(), 2, "the feed is behind");
+        service.apply_feed_message(&raw_feed(15, 15, 14)).await?;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(probe.checkpoints().len(), 2, "the VM feed is still behind");
+        service
+            .apply_feed_message(&raw_feed_for_protocols(15, 15, 14, &["vm:balancer_v2"]))
+            .await?;
+        sleep(Duration::from_millis(100)).await;
+        history.stop_checkpoint_task().await;
+        let blocks: Vec<_> = probe
+            .checkpoints()
+            .iter()
+            .map(CapturedState::block_number)
+            .collect();
+        assert_eq!(blocks, [10, 12, 15]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn head_updates_respect_checkpoint_failure_backoff() -> Result<()> {
+        let (history, _) = test_state_history_runtime(8);
+        let (service, observer) = checkpoint_service_with_observer(&history).await?;
+        history
+            .handle
+            .clone()
+            .shutdown(Duration::from_secs(1))
+            .await;
+        // Renew the same head after its observation expires.
+        sleep(Duration::from_secs(120)).await;
+        assert!(!observer.snapshot().is_observation_available());
+        let poll = Duration::from_secs(10);
+        spawn_state_history_checkpoint_task(vec![service], Arc::clone(&history), poll, 2)?;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(history.handle.status().checkpoints_failed, 0);
+
+        observer.observe_for_test(block(10));
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(history.handle.status().checkpoints_failed, 1);
+        observer.observe_for_test(block(11));
+        observer.observe_for_test(block(10));
+        sleep(3 * poll).await;
+        assert_eq!(history.handle.status().checkpoints_failed, 1);
+        sleep(poll).await;
+        assert_eq!(history.handle.status().checkpoints_failed, 2);
+        sleep(5 * poll).await;
+        assert_eq!(history.handle.status().checkpoints_failed, 2);
+        sleep(poll).await;
+        history.stop_checkpoint_task().await;
+        assert_eq!(history.handle.status().checkpoints_failed, 3);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn checkpoint_capture_enqueues_the_catalog_without_publishing() -> Result<()> {
         let writer = ServiceFakeRedisWriter::default();
@@ -4070,16 +4288,14 @@ mod tests {
             .await?;
         let published_before_capture = writer.appends().await.len();
 
-        let completed = BroadcasterServiceState::capture_state_history_checkpoint(
+        let outcome = BroadcasterServiceState::capture_interval_checkpoint(
             std::slice::from_ref(&service),
-            state_history::CheckpointKind::Interval,
             None,
-            None,
-            Default::default(),
+            1800,
         )
         .await?;
 
-        assert_eq!(completed, Some(10));
+        assert_eq!(outcome, CheckpointOutcome::Enqueued(10));
         timeout(Duration::from_secs(2), async {
             while probe.token_snapshots().is_empty() {
                 tokio::task::yield_now().await;
@@ -4140,16 +4356,14 @@ mod tests {
         let token = dummy_token(9, "NINE");
         store.insert_batch([token.clone()]).await;
 
-        let completed = BroadcasterServiceState::capture_state_history_checkpoint(
+        let outcome = BroadcasterServiceState::capture_interval_checkpoint(
             std::slice::from_ref(&service),
-            state_history::CheckpointKind::Interval,
             None,
-            None,
-            Default::default(),
+            1800,
         )
         .await?;
 
-        assert_eq!(completed, Some(10));
+        assert_eq!(outcome, CheckpointOutcome::Enqueued(10));
         timeout(Duration::from_secs(2), async {
             while probe.token_snapshots().is_empty() {
                 tokio::task::yield_now().await;
@@ -4195,10 +4409,9 @@ mod tests {
                 checkpoint_service
                     .apply_update(&native_only_update(13, "native-slip"))
                     .await?;
-                BroadcasterServiceState::capture_state_history_checkpoint(
+                BroadcasterServiceState::capture_boundary_checkpoint(
                     std::slice::from_ref(&checkpoint_service),
-                    state_history::CheckpointKind::Boundary,
-                    Some(request.position),
+                    request.position,
                     request.complete_native_block,
                     request.book_observations,
                 )
@@ -4357,13 +4570,12 @@ mod tests {
             .await?;
         let pin_time_boundary = publisher.replay_boundary().await?;
 
-        let completed = BroadcasterServiceState::capture_state_history_checkpoint(
+        let completed = BroadcasterServiceState::capture_boundary_checkpoint(
             std::slice::from_ref(&service),
-            state_history::CheckpointKind::Boundary,
-            Some(state_history::StreamPosition {
+            state_history::StreamPosition {
                 generation: promotion_boundary.generation,
                 message_seq: promotion_boundary.exclusive_message_seq,
-            }),
+            },
             Some(10),
             Default::default(),
         )
