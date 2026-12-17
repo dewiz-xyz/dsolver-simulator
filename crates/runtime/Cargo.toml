@@ -16,6 +16,7 @@ alloy-primitives.workspace = true
 alloy-provider.workspace = true
 alloy-transport.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 csv.workspace = true
 dotenv.workspace = true
 futures.workspace = true
@@ -37,6 +38,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tycho-common.workspace = true
 tycho-simulation.workspace = true
+uuid.workspace = true
 broadcaster_replay_client = { package = "broadcaster-replay-client", path = "../broadcaster-replay-client" }
 simulator_core = { package = "simulator-core", path = "../simulator-core" }
 simulator_replay = { package = "simulator-replay", path = "../simulator-replay" }

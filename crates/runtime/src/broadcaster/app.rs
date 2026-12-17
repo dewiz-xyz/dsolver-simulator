@@ -724,6 +724,7 @@ fn spawn_broadcaster_stream_task(
 
     tokio::spawn(async move {
         info!("Starting broadcaster upstream supervisor...");
+        let raw = service.clone();
         let build = move || async move {
             build_broadcaster_raw_stream(
                 &tycho_url,
@@ -732,6 +733,7 @@ fn spawn_broadcaster_stream_task(
                 tvl_keep_threshold,
                 chain,
                 &protocols,
+                raw.raw_resync_active(),
             )
             .await
         };
@@ -1015,7 +1017,7 @@ pub(super) fn spawn_snapshot_artifact_refresh_task(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {},
-                _ = raw.wait_for_revert_refresh() => {},
+                _ = raw.wait_for_snapshot_refresh() => {},
             }
             let _ = BroadcasterServiceState::run_snapshot_export_preflight(&services).await;
         }

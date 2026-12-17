@@ -1023,7 +1023,7 @@ impl BroadcasterSnapshotCache {
 
     // Called under the same lifecycle gate as the following snapshot pin. Do not
     // re-bootstrap a consumer onto the revert itself or onto a partial successor.
-    pub(crate) async fn ready_after_revert(
+    pub(crate) async fn ready_for_snapshot_refresh(
         &self,
         required: &BTreeMap<BroadcasterBackend, Vec<ProtocolKind>>,
     ) -> bool {

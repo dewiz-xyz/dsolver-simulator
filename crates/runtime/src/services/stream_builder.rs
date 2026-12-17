@@ -1,3 +1,5 @@
+mod aligned_start;
+
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
@@ -29,6 +31,7 @@ pub async fn build_broadcaster_raw_stream(
     tvl_keep_threshold: f64,
     chain: Chain,
     protocols: &BroadcasterProtocols,
+    replacement: bool,
 ) -> Result<(
     tokio::task::JoinHandle<()>,
     impl futures::Stream<
@@ -47,11 +50,14 @@ pub async fn build_broadcaster_raw_stream(
         chain,
     );
 
-    for protocol in protocols.native.iter().chain(protocols.vm.iter()) {
-        builder = builder.exchange(protocol.as_str(), tvl_filter.clone());
-    }
-
-    let (lifecycle_task, rx) = builder.build().await?;
+    let (lifecycle_task, rx) = if replacement {
+        aligned_start::build(tycho_url, api_key, chain, protocols, tvl_filter).await?
+    } else {
+        for protocol in protocols.native.iter().chain(protocols.vm.iter()) {
+            builder = builder.exchange(protocol.as_str(), tvl_filter.clone());
+        }
+        builder.build().await?
+    };
     Ok((
         lifecycle_task,
         ReceiverStream::new(rx).map(|item| {
@@ -122,6 +128,10 @@ pub struct BroadcasterProtocols {
 
 pub use super::rfq_stream::build_rfq_stream;
 
+const RAW_TIMEOUT_SECS: u64 = 15;
+const SOCKET_RETRY: Duration = Duration::from_secs(1);
+const PROTOCOL_RETRY: Duration = Duration::from_secs(2);
+
 fn raw_base_builder(
     tycho_url: &str,
     api_key: &str,
@@ -138,15 +148,9 @@ fn raw_base_builder(
     let tvl_filter = ComponentFilter::with_tvl_range(keep_tvl, add_tvl);
 
     let builder = TychoStreamBuilder::new(tycho_url, chain)
-        .timeout(15)
-        .websockets_retry_config(&RetryConfiguration::constant(
-            u64::MAX,
-            Duration::from_secs(1),
-        ))
-        .state_synchronizer_retry_config(&RetryConfiguration::constant(
-            u64::MAX,
-            Duration::from_secs(2),
-        ))
+        .timeout(RAW_TIMEOUT_SECS)
+        .websockets_retry_config(&RetryConfiguration::constant(u64::MAX, SOCKET_RETRY))
+        .state_synchronizer_retry_config(&RetryConfiguration::constant(u64::MAX, PROTOCOL_RETRY))
         .auth_key(Some(api_key.to_string()));
 
     let builder = if let Some(policy) = RawResyncPolicy::for_chain(chain.id()) {
