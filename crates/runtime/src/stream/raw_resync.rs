@@ -11,21 +11,20 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout_at, Instant};
 use tracing::{info, warn};
 
+use crate::broadcaster::resync::RawResyncPolicy;
+
 use super::{
     monitor_broadcaster_recovery, run_raw_session, BroadcasterRecoveryConfig,
     BroadcasterStreamControls, RawFeedItem, RawStreamCompletion, StreamHealth, StreamRestartReason,
     StreamSupervisorConfig,
 };
 
-// Starts when the broadcaster rejects a gap. The upstream socket may have
-// dropped earlier, so this is a fallback deadline, not a reset-to-ready SLA.
-const RESYNC_BUDGET: Duration = Duration::from_secs(20);
-// A Base export alone can take 17s at p95. Start this clock at the commit
-// that wakes the exporter, including any time waiting for it to become free.
+// Snapshot installation has its own deadline from the Redis commit. It
+// includes any time queued behind an export that was already in progress.
 const SNAPSHOT_EXPORT_BUDGET: Duration = Duration::from_secs(30);
 const RECHECK_INTERVAL: Duration = Duration::from_millis(50);
 
-pub(crate) async fn supervise_base_raw_stream<F, Fut, S>(
+pub(crate) async fn supervise_raw_stream<F, Fut, S>(
     build: F,
     health: Arc<StreamHealth>,
     cfg: StreamSupervisorConfig,
@@ -37,6 +36,10 @@ where
     Fut: Future<Output = Result<(JoinHandle<()>, S)>> + Send,
     S: Stream<Item = RawFeedItem> + Unpin + Send + 'static,
 {
+    let Some(policy) = RawResyncPolicy::for_chain(controls.service.chain_id()) else {
+        return super::run_broadcaster_raw_stream_once(build, health, cfg, recovery, controls)
+            .await;
+    };
     if !controls.wait_until_resumed().await {
         return Ok(());
     }
@@ -45,14 +48,14 @@ where
     let monitor = monitor_broadcaster_recovery(&controls.service, recovery, Instant::now());
     let result = tokio::select! {
         biased;
-        result = run_sessions(build, health, cfg, &controls) => result,
+        result = run_sessions(build, health, cfg, &controls, policy) => result,
         exit = monitor => Ok(RawStreamCompletion::Stream(exit)),
     };
     match result {
         Ok(completion) => completion.finish(&controls).await,
         Err(error) => {
             controls
-                .mark_disconnected_for_exit("base_session_failed", Some(error.to_string()))
+                .mark_disconnected_for_exit(policy.failed, Some(error.to_string()))
                 .await;
             Err(error)
         }
@@ -64,6 +67,7 @@ async fn run_sessions<F, Fut, S>(
     health: Arc<StreamHealth>,
     cfg: StreamSupervisorConfig,
     controls: &BroadcasterStreamControls,
+    policy: RawResyncPolicy,
 ) -> Result<RawStreamCompletion>
 where
     F: FnOnce() -> Fut + Clone + Send + 'static,
@@ -73,15 +77,17 @@ where
     let pause_epoch = controls.service.shared_publisher_pause_epoch();
     let mut previous: Option<oneshot::Receiver<()>> = None;
     loop {
+        // The commit deadline covers fencing, teardown, bootstrap, and publication.
+        // The socket can have dropped before the first observable gap.
         let started = Instant::now();
         let old = previous.take();
         let commit = if old.is_some() {
             let committed = timeout_at(
-                started + RESYNC_BUDGET,
-                controls.service.begin_base_resync(),
+                started + policy.commit_budget,
+                controls.service.begin_raw_resync(),
             )
             .await
-            .context("Base resync could not fence the old feed in time")??;
+            .context("Raw resync could not fence the old feed in time")??;
             Some(committed)
         } else {
             None
@@ -96,7 +102,7 @@ where
             let built = worker
                 .built
                 .await
-                .context("Base Tycho worker exited during build")?;
+                .context("raw Tycho worker exited during build")?;
             Ok::<_, anyhow::Error>((built, worker.stop, worker.stopped))
         };
         let session = async {
@@ -126,7 +132,7 @@ where
         let (completion, stopped) = if let Some(committed) = commit {
             tokio::select! {
                 biased;
-                result = wait_for_ready(controls, started, committed) => {
+                result = wait_for_ready(controls, started, policy, committed) => {
                     result?;
                     session.await?
                 }
@@ -138,8 +144,9 @@ where
         match &completion {
             RawStreamCompletion::Stream(exit) if exit.reason == StreamRestartReason::HeaderGap => {
                 warn!(
-                    event = "tycho_base_resync_started",
-                    "Discarding the discontinuous feed and rebuilding Base in process"
+                    event = policy.started,
+                    chain_id = controls.service.chain_id(),
+                    "Discarding the discontinuous feed and rebuilding the raw feed in process"
                 );
                 previous = stopped;
             }
@@ -151,46 +158,48 @@ where
 async fn wait_for_ready(
     controls: &BroadcasterStreamControls,
     started: Instant,
+    policy: RawResyncPolicy,
     committed: oneshot::Receiver<Instant>,
 ) -> Result<()> {
-    let deadline = started + RESYNC_BUDGET;
+    let deadline = started + policy.commit_budget;
     let commit = timeout_at(deadline, committed);
     tokio::pin!(commit);
     let committed_at = loop {
         tokio::select! {
             biased;
             result = &mut commit => break result
-                .context("Base replacement did not commit within the gap budget")?
-                .context("Base recovery ended without a commit")?,
+                .context("Raw replacement did not commit within the gap budget")?
+                .context("Raw recovery ended without a commit")?,
             result = async {
                 sleep(RECHECK_INTERVAL).await;
-                controls.service.recheck_base_reference().await
+                controls.service.recheck_raw_reference().await
             } => result?,
         }
     };
     anyhow::ensure!(
         committed_at <= deadline,
-        "Base replacement committed after the gap budget"
+        "Raw replacement committed after the gap budget"
     );
     timeout_at(committed_at + SNAPSHOT_EXPORT_BUDGET, async {
         loop {
-            controls.service.recheck_base_reference().await?;
-            if controls.service.base_resync_ready().await {
+            controls.service.recheck_raw_reference().await?;
+            if controls.service.raw_resync_ready().await {
                 break Ok::<_, anyhow::Error>(());
             }
             sleep(RECHECK_INTERVAL).await;
         }
     })
     .await
-    .context("Base replacement did not install a covering snapshot and become ready within the snapshot export budget")??;
-    controls.service.finish_base_resync();
+    .context("Raw replacement did not install a covering snapshot and become ready within the snapshot export budget")??;
+    controls.service.finish_raw_resync();
     let ready = Instant::now();
     info!(
-        event = "tycho_base_resync_committed",
+        event = policy.committed,
+        chain_id = controls.service.chain_id(),
         gap_to_commit_ms = (committed_at - started).as_millis() as u64,
         commit_to_ready_ms = (ready - committed_at).as_millis() as u64,
         gap_to_ready_ms = (ready - started).as_millis() as u64,
-        "Base writer ready in the same generation"
+        "Raw writer ready in the same generation"
     );
     Ok(())
 }
@@ -215,7 +224,7 @@ impl<S: Send + 'static> SessionWorker<S> {
         let (stop, mut stopping) = oneshot::channel();
         let (finished, stopped) = oneshot::channel();
         std::thread::Builder::new()
-            .name("base-tycho".into())
+            .name("raw-tycho".into())
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
@@ -241,7 +250,7 @@ impl<S: Send + 'static> SessionWorker<S> {
                 drop(runtime);
                 let _ = finished.send(());
             })
-            .context("starting Base Tycho runtime")?;
+            .context("starting raw Tycho runtime")?;
         Ok(Self {
             built,
             stop,

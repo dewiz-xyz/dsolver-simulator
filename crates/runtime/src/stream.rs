@@ -1,5 +1,5 @@
-mod base_resync;
-pub(crate) use base_resync::supervise_base_raw_stream;
+mod raw_resync;
+pub(crate) use raw_resync::supervise_raw_stream;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use tycho_simulation::{
 };
 
 use crate::broadcaster::redis_publisher::current_time_ms;
+use crate::broadcaster::resync::RawResyncPolicy;
 use crate::broadcaster::service::BroadcasterServiceState;
 use crate::broadcaster::state::TychoHeaderGap;
 use crate::chain_head::ChainHeadAgreement;
@@ -509,7 +510,9 @@ async fn handle_broadcaster_raw_update(
     let applied = match service.apply_feed_message_with_progress(&update).await {
         Ok(applied) => applied,
         Err(error) => {
-            let reason = if error.is::<TychoHeaderGap>() && service.chain_id() == 8453 {
+            let reason = if error.is::<TychoHeaderGap>()
+                && RawResyncPolicy::for_chain(service.chain_id()).is_some()
+            {
                 StreamRestartReason::HeaderGap
             } else {
                 StreamRestartReason::Error
@@ -1896,7 +1899,7 @@ pub(crate) mod tests {
         let stop = CancellationToken::new();
         let building = Arc::new(Notify::new());
         let started = Arc::clone(&building);
-        let task = tokio::spawn(super::supervise_base_raw_stream(
+        let task = tokio::spawn(super::supervise_raw_stream(
             move || async move {
                 started.notify_one();
                 std::future::pending::<anyhow::Result<(tokio::task::JoinHandle<()>, TestRawStream)>>().await
@@ -1932,7 +1935,7 @@ pub(crate) mod tests {
         let service =
             test_service_with_publisher(8453, BroadcasterBackend::Native, Arc::clone(&publisher));
         let stop = CancellationToken::new();
-        let task = tokio::spawn(super::supervise_base_raw_stream(
+        let task = tokio::spawn(super::supervise_raw_stream(
             || async {
                 let stream = futures::stream::iter([Ok(native_feed(10)), Ok(native_feed(11))])
                     .chain(futures::stream::pending());

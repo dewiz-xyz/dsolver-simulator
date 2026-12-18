@@ -1540,6 +1540,28 @@ async fn configured_writer_lease_ttl_is_used_for_all_fenced_writer_commands() ->
     Ok(())
 }
 
+#[test]
+fn recovery_payload_preserves_bytes_and_digests_across_utf8_split() -> Result<()> {
+    assert!(super::prepare_recovery_payload(String::new()).is_err());
+    let prefix = "x".repeat(super::RECOVERY_FRAGMENT_TARGET_BYTES - 1);
+    for (payload, count) in [(String::from("single"), 1), (format!("{prefix}éz"), 2)] {
+        let (fragments, digest) = super::prepare_recovery_payload(payload.clone())?;
+        assert_eq!(fragments.len(), count);
+        assert_eq!(digest, super::digest_bytes(payload.as_bytes()));
+        let mut restored = String::new();
+        for fragment in fragments {
+            assert!(fragment.payload.len() <= super::RECOVERY_FRAGMENT_TARGET_BYTES);
+            assert_eq!(
+                fragment.digest,
+                super::digest_bytes(fragment.payload.as_bytes())
+            );
+            restored.push_str(&fragment.payload);
+        }
+        assert_eq!(restored, payload);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn recovery_transaction_appends_start_chunks_buffer_a_and_commit_contiguously() -> Result<()>
 {
@@ -1591,6 +1613,16 @@ async fn recovery_transaction_appends_start_chunks_buffer_a_and_commit_contiguou
             .collect::<Vec<_>>(),
         vec![2, 3, 4, 5, 6]
     );
+    for append in recovery_entries {
+        if append.entry.kind == BroadcasterMessageKind::RecoveryChunk {
+            let envelope: BroadcasterEnvelope = serde_json::from_str(&append.entry.payload_json)?;
+            let BroadcasterPayload::RecoveryChunk(chunk) = envelope.payload else {
+                return Err(anyhow!("missing recovery chunk"));
+            };
+            let measured = super::redis_entry_encoded_size(&publisher_config(), &append.entry)?;
+            assert_eq!(chunk.encoded_bytes, u64::try_from(measured)?);
+        }
+    }
     assert_eq!(publication.commit_entry_id, "1-6");
     Ok(())
 }

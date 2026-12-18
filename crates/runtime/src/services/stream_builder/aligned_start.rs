@@ -27,7 +27,7 @@ use tycho_simulation::{
 use uuid::Uuid;
 
 use super::{
-    BroadcasterProtocols, BASE_SNAPSHOT_JITTER, PROTOCOL_RETRY, RAW_TIMEOUT_SECS, SOCKET_RETRY,
+    BroadcasterProtocols, RawResyncPolicy, PROTOCOL_RETRY, RAW_TIMEOUT_SECS, SOCKET_RETRY,
 };
 
 type Deltas = mpsc::Receiver<BlockAggregatedChanges>;
@@ -160,6 +160,7 @@ pub(super) async fn build(
     protocols: &BroadcasterProtocols,
     filter: ComponentFilter,
 ) -> Result<(JoinHandle<()>, RawFeed)> {
+    let policy = RawResyncPolicy::for_chain(chain.id()).context("unsupported raw resync chain")?;
     let names: HashSet<_> = protocols
         .native
         .iter()
@@ -184,7 +185,7 @@ pub(super) async fn build(
             .with_compression(true),
     )?;
     let systems = ProtocolSystemsInfo::fetch(&rpc, chain, &names).await;
-    // The Base defaults in Tycho 0.525.0 allow 50 missed blocks. The shorter
+    // The Base and Ethereum defaults in Tycho 0.525.0 allow 50 missed blocks. The shorter
     // resync deadline still bounds startup if any subscription never arrives.
     let block_secs = chain.try_block_time_secs()?;
     let mut blocks = BlockSynchronizer::new(
@@ -215,7 +216,7 @@ pub(super) async fn build(
             block_secs + RAW_TIMEOUT_SECS,
         )
         .with_dci(dci)
-        .with_snapshot_jitter(BASE_SNAPSHOT_JITTER);
+        .with_snapshot_jitter(policy.snapshot_jitter);
         blocks = blocks.register_synchronizer(id, protocol);
     }
     let connection = socket.connect().await?;

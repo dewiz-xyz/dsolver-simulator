@@ -1308,7 +1308,15 @@ impl BroadcasterRedisPublisher {
     ) -> Result<BroadcasterRecoveryPublication> {
         let _coordinator = self.recovery_coordinator.lock().await;
         ensure_recovery_not_cancelled(cancelled)?;
-        let fragments = prepare_recovery_fragments(&transaction.replacement_json)?;
+        // Digest the immutable replacement before locking the live writer.
+        // Lease renewals must be able to run even for multi-megabyte rebuilds.
+        let replacement_bytes = u64::try_from(transaction.replacement_json.len())?;
+        let (fragments, replacement_digest) = tokio::task::spawn_blocking(move || {
+            prepare_recovery_payload(transaction.replacement_json)
+        })
+        .await
+        .context("recovery payload preparation worker failed")??;
+        ensure_recovery_not_cancelled(cancelled)?;
         let recovery_id = transaction.recovery_id.clone();
         let recovery_gate = self.recovery_gate.lock().await;
         anyhow::ensure!(
@@ -1355,12 +1363,11 @@ impl BroadcasterRedisPublisher {
             chunk_encoded_bytes.push(u64::try_from(encoded_bytes)?);
         }
 
-        let replacement_digest = digest_bytes(transaction.replacement_json.as_bytes());
         let manifest = BroadcasterRecoveryManifest::new(
             recovery_id.clone(),
             target_state_version,
             transaction.backends.clone(),
-            u64::try_from(transaction.replacement_json.len())?,
+            replacement_bytes,
             chunk_encoded_bytes,
             fragments
                 .iter()
@@ -2338,13 +2345,34 @@ struct RecoveryEntryScope<'a> {
     backends: &'a [BroadcasterBackend],
 }
 
-fn prepare_recovery_fragments(replacement_json: &str) -> Result<Vec<PreparedRecoveryFragment>> {
+fn prepare_recovery_payload(
+    replacement_json: String,
+) -> Result<(Vec<PreparedRecoveryFragment>, String)> {
     if replacement_json.is_empty() {
         return Err(anyhow!(
             "broadcaster recovery replacement must not be empty"
         ));
     }
 
+    if replacement_json.len() <= RECOVERY_FRAGMENT_TARGET_BYTES {
+        let digest = digest_bytes(replacement_json.as_bytes());
+        let fragment = PreparedRecoveryFragment {
+            payload: replacement_json,
+            digest: digest.clone(),
+        };
+        return Ok((vec![fragment], digest));
+    }
+
+    // The manifest hashes the original bytes, independently of the ordered
+    // fragment digests. Keep both passes off the async executor.
+    let (fragments, digest) = rayon::join(
+        || prepare_recovery_fragments(&replacement_json),
+        || digest_bytes(replacement_json.as_bytes()),
+    );
+    Ok((fragments?, digest))
+}
+
+fn prepare_recovery_fragments(replacement_json: &str) -> Result<Vec<PreparedRecoveryFragment>> {
     let mut fragments = Vec::new();
     let mut offset = 0usize;
     while offset < replacement_json.len() {
@@ -2377,7 +2405,9 @@ fn build_recovery_chunk_entry(
     chunk_index: usize,
     fragment: &PreparedRecoveryFragment,
 ) -> Result<(BroadcasterRedisStreamEntry, usize)> {
-    let mut encoded_bytes = 1usize;
+    // The size includes its own decimal digits. The nonempty fragment is a
+    // lower bound that usually has the final digit count, saving a full encode.
+    let mut encoded_bytes = fragment.payload.len();
     for _ in 0..4 {
         let chunk = BroadcasterRecoveryChunk::new(
             recovery_scope.recovery_id.to_string(),

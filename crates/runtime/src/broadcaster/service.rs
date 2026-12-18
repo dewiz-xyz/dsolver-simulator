@@ -261,7 +261,7 @@ impl RecoveryPublicationPhase {
 struct RecoveryPublicationState {
     work_id: u64,
     phase: RecoveryPublicationPhase,
-    base_resync_commit: Option<oneshot::Sender<Instant>>,
+    raw_resync_commit: Option<oneshot::Sender<Instant>>,
     local_failures: u8,
     started_at: Instant,
     warned: bool,
@@ -290,7 +290,7 @@ impl Default for RecoveryPublicationState {
         Self {
             work_id: 0,
             phase: RecoveryPublicationPhase::Idle,
-            base_resync_commit: None,
+            raw_resync_commit: None,
             local_failures: 0,
             started_at: Instant::now(),
             warned: false,
@@ -422,7 +422,7 @@ pub struct BroadcasterServiceState {
     snapshot_artifact: Arc<RwLock<Option<Arc<BroadcasterSnapshotArtifact>>>>,
     snapshot_boundary_retention: Arc<Mutex<Option<CachedSnapshotBoundaryRetention>>>,
     snapshot_refresh_active: Arc<AtomicBool>,
-    base_resync_active: Arc<AtomicBool>,
+    raw_resync_active: Arc<AtomicBool>,
     snapshot_refresh: Arc<SnapshotRefresh>,
     recovery_publication: Arc<Mutex<RecoveryPublicationState>>,
     recovery_workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -483,7 +483,7 @@ impl BroadcasterServiceState {
             snapshot_artifact: Arc::new(RwLock::new(None)),
             snapshot_boundary_retention: Arc::new(Mutex::new(None)),
             snapshot_refresh_active: Arc::new(AtomicBool::new(false)),
-            base_resync_active: Arc::new(AtomicBool::new(false)),
+            raw_resync_active: Arc::new(AtomicBool::new(false)),
             snapshot_refresh: Arc::default(),
             recovery_publication: Arc::new(Mutex::new(RecoveryPublicationState::default())),
             recovery_workers: Arc::new(Mutex::new(Vec::new())),
@@ -622,29 +622,29 @@ impl BroadcasterServiceState {
         self.upstream.mark_build_failed(error).await;
     }
 
-    pub(crate) fn base_resync_active(&self) -> bool {
-        self.base_resync_active.load(Ordering::Acquire)
+    pub(crate) fn raw_resync_active(&self) -> bool {
+        self.raw_resync_active.load(Ordering::Acquire)
     }
 
     // The caller owns the raw stream. Never turn a passive warmup, writer
     // handoff, or an in-flight recovery failure into a second publication.
-    pub(crate) async fn begin_base_resync(&self) -> Result<oneshot::Receiver<Instant>> {
+    pub(crate) async fn begin_raw_resync(&self) -> Result<oneshot::Receiver<Instant>> {
         let _gate = self.lifecycle_gate.lock().await;
         anyhow::ensure!(
-            self.chain_id() == 8453
+            crate::broadcaster::resync::RawResyncPolicy::for_chain(self.chain_id()).is_some()
                 && self.initial_bootstrap_is_complete()
                 && !self.required_protocols.is_empty()
                 && self.snapshot_artifact.read().await.is_some()
                 && !self.redis_publisher.feeds_are_paused()
                 && self.publisher_mode().await == BroadcasterRedisPublisherMode::Active
                 && self.recovery_publication.lock().await.phase == RecoveryPublicationPhase::Idle,
-            "Base resync requires a bootstrapped active writer with no recovery in flight"
+            "Raw resync requires a bootstrapped active writer with no recovery in flight"
         );
         let observer = self
             .chain_head_observer
             .clone()
-            .context("missing Base RPC observer")?;
-        self.base_resync_active.store(true, Ordering::Release);
+            .context("missing chain RPC observer")?;
+        self.raw_resync_active.store(true, Ordering::Release);
         self.upstream.mark_disconnected("header_gap", None).await;
         self.cache
             .begin_verified_replacement(observer, self.required_protocols.clone())
@@ -653,16 +653,16 @@ impl BroadcasterServiceState {
         // Arm this gap under the lifecycle gate. A previous recovery's status
         // must never start the new export deadline.
         let (commit, committed) = oneshot::channel();
-        self.recovery_publication.lock().await.base_resync_commit = Some(commit);
+        self.recovery_publication.lock().await.raw_resync_commit = Some(commit);
         Ok(committed)
     }
 
-    pub(crate) async fn recheck_base_reference(&self) -> Result<()> {
+    pub(crate) async fn recheck_raw_reference(&self) -> Result<()> {
         let _gate = self.lifecycle_gate.lock().await;
         anyhow::ensure!(
             !self.redis_publisher.feeds_are_paused()
                 && self.publisher_mode().await == BroadcasterRedisPublisherMode::Active,
-            "Base writer lost authority during resync"
+            "Raw writer lost authority during resync"
         );
         if let Some(source) = self.cache.confirm_waiting_replacement().await {
             self.start_recovery_publication(source).await;
@@ -670,7 +670,7 @@ impl BroadcasterServiceState {
         Ok(())
     }
 
-    pub(crate) async fn base_resync_ready(&self) -> bool {
+    pub(crate) async fn raw_resync_ready(&self) -> bool {
         let status = self.status_snapshot().await;
         status.readiness == BroadcasterReadiness::Ready
             && status.recovery.last_outcome == Some("committed")
@@ -678,8 +678,8 @@ impl BroadcasterServiceState {
             && self.publisher_mode().await == BroadcasterRedisPublisherMode::Active
     }
 
-    pub(crate) fn finish_base_resync(&self) {
-        self.base_resync_active.store(false, Ordering::Release);
+    pub(crate) fn finish_raw_resync(&self) {
+        self.raw_resync_active.store(false, Ordering::Release);
     }
 
     pub async fn mark_stream_disconnected(
@@ -745,7 +745,7 @@ impl BroadcasterServiceState {
         // Close promotion here instead of waiting for main to get the feed error, so an
         // attempt that finishes in that gap can't promote a writer that's about to exit.
         self.redis_publisher.begin_shutdown();
-        if self.base_resync_active() {
+        if self.raw_resync_active() {
             self.cancel_recovery_publication().await;
         }
         // Fatal feed paths must reach main before the process shutdown deadline can start.
@@ -1246,7 +1246,7 @@ impl BroadcasterServiceState {
         let _gate = self.lifecycle_gate.lock().await;
         let staged = self
             .cache
-            .stage_session_update(feed, self.base_resync_active())
+            .stage_session_update(feed, self.raw_resync_active())
             .await;
         if staged
             .as_ref()
@@ -1729,8 +1729,8 @@ impl BroadcasterServiceState {
         // The exporter takes this lock before pinning a snapshot. This also wakes
         // any pending refresh for a revert buffered during recovery.
         self.snapshot_refresh
-            .observe_commit(self.base_resync_active());
-        if let Some(commit) = recovery.base_resync_commit.take() {
+            .observe_commit(self.raw_resync_active());
+        if let Some(commit) = recovery.raw_resync_commit.take() {
             let _ = commit.send(Instant::now());
         }
         drop(recovery);
@@ -1931,7 +1931,7 @@ impl BroadcasterServiceState {
     }
 
     pub async fn broadcast_heartbeat(&self) -> Result<()> {
-        if self.base_resync_active()
+        if self.raw_resync_active()
             || self.recovery_is_active().await
             || self.redis_publisher.recovery_gate_is_open().await
         {
@@ -1972,7 +1972,7 @@ impl BroadcasterServiceState {
             "combined broadcaster snapshot session requires at least one service"
         );
         ensure_shared_lifecycle(services, "combined broadcaster snapshot session")?;
-        if services.iter().any(Self::base_resync_active) {
+        if services.iter().any(Self::raw_resync_active) {
             return Ok(None);
         }
         if let Err(error) = services[0].redis_publisher.verify_active_writer().await {
@@ -2010,7 +2010,7 @@ impl BroadcasterServiceState {
         }
         // Retention checks may span an entire resync. Recheck admission and
         // artifact identity after the last Redis await.
-        if services.iter().any(Self::base_resync_active)
+        if services.iter().any(Self::raw_resync_active)
             || services[0]
                 .snapshot_artifact
                 .read()
@@ -2080,7 +2080,7 @@ impl BroadcasterServiceState {
             snapshot.readiness = BroadcasterReadiness::SnapshotUnexportable;
         }
         let recovery = self.recovery_status().await;
-        if recovery.active || (self.base_resync_active() && self.snapshot_refresh.pending()) {
+        if recovery.active || (self.raw_resync_active() && self.snapshot_refresh.pending()) {
             snapshot.readiness = BroadcasterReadiness::UpstreamRecovering;
         }
         snapshot.recovery = recovery;
@@ -2276,10 +2276,12 @@ impl BroadcasterServiceState {
             };
 
             let (artifact, largest_payload_bytes) = tokio::task::spawn_blocking(move || {
+                // build_snapshot_artifact measures and caps every final envelope
+                // after the merge assigns chunk indices and message sequences.
                 let exports = captured
                     .into_iter()
                     .map(|(cache, source, max_payload_bytes)| {
-                        cache.export_snapshot_source(source, max_payload_bytes)
+                        cache.assemble_snapshot_source(source, max_payload_bytes)
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let export = combine_snapshot_exports(chain_id, exports)?;
@@ -2982,7 +2984,7 @@ fn ensure_shared_lifecycle(services: &[BroadcasterServiceState], context: &str) 
 
 #[cfg(test)]
 mod tests {
-    mod base_resync;
+    mod raw_resync;
     use std::collections::{BTreeMap, HashMap};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -5911,6 +5913,35 @@ mod tests {
 
         assert!(format!("{error:#}").contains("failed to publish accepted broadcaster delta"));
         assert!(publisher.status_snapshot().await.replay_boundary.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_artifact_enforces_byte_cap_after_combining_backends() -> Result<()> {
+        let mut exports = Vec::new();
+        let mut limit = 0;
+        for backend in [BroadcasterBackend::Native, BroadcasterBackend::Vm] {
+            let mut export = snapshot_export();
+            let Some(BroadcasterPayload::SnapshotStart(start)) = export.payloads.first_mut() else {
+                return Err(anyhow!("expected snapshot_start"));
+            };
+            start.backends.push(backend);
+            let (_, largest) =
+                super::build_snapshot_artifact(1, export.clone(), replay_boundary())?;
+            limit = limit.max(largest);
+            exports.push(export);
+        }
+        for export in &mut exports {
+            export.max_payload_bytes = limit;
+            super::build_snapshot_artifact(1, export.clone(), replay_boundary())?;
+        }
+        let combined = super::combine_snapshot_exports(1, exports)?;
+        let Err(error) = super::build_snapshot_artifact(1, combined, replay_boundary()) else {
+            return Err(anyhow!(
+                "expected combined snapshot_start to exceed the byte cap"
+            ));
+        };
+        assert!(error.to_string().contains("snapshot payload 0"));
         Ok(())
     }
 
