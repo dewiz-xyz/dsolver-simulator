@@ -3196,12 +3196,13 @@ mod tests {
             assert_eq!(packed.len(), expected);
             let mut restored = Vec::new();
             for (i, chunk) in packed.into_iter().enumerate() {
-                for raw in &chunk.partitions {
-                    if i == 0 {
-                        assert_eq!(raw.sync_statuses, partition.sync_statuses);
-                    } else {
-                        assert!(raw.sync_statuses.is_empty());
-                    }
+                let [raw] = chunk.partitions.as_slice() else {
+                    return Err(anyhow!("expected one partition per chunk"));
+                };
+                if i == 0 {
+                    assert_eq!(raw.sync_statuses, partition.sync_statuses);
+                } else {
+                    assert!(raw.sync_statuses.is_empty());
                 }
                 assert!(ctx.chunk_size(chunk.clone())? <= cap);
                 restored.extend(chunk.partitions.into_iter().flat_map(|p| p.messages));
