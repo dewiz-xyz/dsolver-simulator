@@ -161,14 +161,14 @@ Redis append and snapshot-session creation are fenced so stale writers cannot pu
 
 The raw client keeps the same subscription state when the next block follows the last accepted block. It spreads retry snapshot requests over at most five seconds. A discontinuous snapshot on an active, bootstrapped writer triggers an in-process rebuild. On Ethereum, a complete native block that skips a height and breaks the parent link can trigger the rebuild even if the extractor tracks no pools. Explicit reverts and partial blocks do not trigger this extra check.
 
-The writer discards the triggering message and retires the entire old Tycho runtime before starting a fresh builder. It keeps its Redis generation and independent RFQ feeds. New snapshot sessions and raw heartbeats wait for the replacement. For staggered subscriptions, the broadcaster checks each intervening height and parent hash before taking full snapshots at the highest starting block. All configured protocols must supply fresh state and agree on a complete height and hash confirmed by a fresh RPC observation. Redis publishes the fenced replacement and its ordered catch-up entries. The commit wakes the exporter. Admission stays closed until the installed snapshot covers that commit. A second gap during recovery, loss of writer authority, or an expired budget ends the process.
+The writer discards the triggering message and retires the entire old Tycho runtime before starting a fresh builder. It keeps its Redis generation and independent RFQ feeds. New snapshot sessions and raw heartbeats wait for the replacement. For staggered subscriptions, the broadcaster checks each intervening height and parent hash before taking full snapshots at the highest starting block. All configured protocols must supply fresh state and agree on a complete height and hash confirmed by a fresh RPC observation. Redis publishes the fenced replacement and its ordered catch-up entries. The commit wakes the exporter and starts a separate deadline for snapshot installation and readiness. The exporter verifies the Redis replay boundary under the writer lock, so a concurrent lease renewal cannot supply a cached pre-gap position. Admission stays closed until the installed snapshot covers that commit and the writer is ready. A second gap during recovery, loss of writer authority, or an expired budget ends the process.
 
-| Chain | Gap to readiness budget | Start event | Ready event |
-|---|---:|---|---|
-| Ethereum | 30 s | `tycho_ethereum_resync_started` | `tycho_ethereum_resync_committed` |
-| Base | 20 s | `tycho_base_resync_started` | `tycho_base_resync_committed` |
+| Chain | Gap to Redis commit | Commit to readiness | Start event | Ready event |
+|---|---:|---:|---|---|
+| Ethereum | 30 s | 30 s | `tycho_ethereum_resync_started` | `tycho_ethereum_resync_committed` |
+| Base | 20 s | 30 s | `tycho_base_resync_started` | `tycho_base_resync_committed` |
 
-Measure from the WebSocket error to the ready event on the same task. The `gap_to_ready_ms` metric starts later, when the broadcaster rejects the gap. Track consumer freshness and the first completed solve separately. Normal contiguous reconnects have no resync event.
+Measure from the WebSocket error to the ready event on the same task. The `gap_to_ready_ms` metric starts later, when the broadcaster rejects the gap. Use `gap_to_commit_ms` and `commit_to_ready_ms` to separate the two phases. Track consumer freshness and the first completed solve separately. Normal contiguous reconnects have no resync event.
 
 ## API Surface
 

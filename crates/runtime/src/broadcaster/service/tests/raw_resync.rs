@@ -175,7 +175,7 @@ async fn rebuilds_only_the_feed_and_rechecks_rpc_without_another_block() -> Resu
         }
     })
     .await?;
-    assert!(service.raw_resync_committed().await);
+    assert!(service.raw_resync_ready().await);
     let session = service
         .create_snapshot_session(LIMIT)
         .await?
@@ -244,7 +244,7 @@ async fn missing_protocol_and_second_gap_do_not_publish_or_start_another_session
 async fn rejects_an_empty_snapshot_for_a_previously_populated_protocol() -> Result<()> {
     let (service, writer, observer) = active_writer(8453).await?;
     let before = writer.appends().await.len();
-    service.begin_raw_resync().await?;
+    let _committed = service.begin_raw_resync().await?;
     observer.observe_for_test(head(13));
     let mut empty = snapshot(13);
     for msg in empty.state_msgs.values_mut() {
@@ -434,9 +434,132 @@ async fn ethereum_allows_more_than_twenty_seconds_but_stops_at_thirty() -> Resul
 }
 
 #[tokio::test]
+async fn base_slow_snapshot_preserves_the_replacement_feed_and_writer() -> Result<()> {
+    check_slow_snapshot(8453, 16).await
+}
+
+#[tokio::test]
+async fn ethereum_slow_snapshot_preserves_the_replacement_feed_and_writer() -> Result<()> {
+    check_slow_snapshot(1, 26).await
+}
+
+async fn check_slow_snapshot(chain_id: u64, rebuild_secs: u64) -> Result<()> {
+    let (service, writer, observer) = active_writer(chain_id).await?;
+    let generation = writer.active_generation().await;
+    let stop = CancellationToken::new();
+    let (mut sessions, task) = supervise(&service, stop.clone());
+    let fresh = trigger_gap(&mut sessions).await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(rebuild_secs)).await;
+    observer.observe_for_test(head(13));
+    fresh.send(Ok(snapshot(13))).await?;
+    wait_for_committed_recovery(&service, 13, LIMIT).await?;
+    let boundary = service.redis_publisher.replay_boundary().await?;
+
+    // A 17-second export crosses the rebuild deadline. Until installation the
+    // new feed should keep running, but the old snapshot must stay unavailable.
+    tokio::time::advance(Duration::from_secs(17)).await;
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+    assert!(service.create_snapshot_session(LIMIT).await?.is_none());
+    BroadcasterServiceState::run_snapshot_export_preflight(std::slice::from_ref(&service)).await?;
+    timeout(LIMIT, async {
+        while service.raw_resync_active() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    let session = service
+        .create_snapshot_session(LIMIT)
+        .await?
+        .ok_or_else(|| anyhow!("no post-commit session"))?;
+    assert_eq!(session.redis_replay_boundary, boundary);
+    assert_eq!(writer.active_generation().await, generation);
+    assert!(!fresh.is_closed());
+    assert!(sessions.try_recv().is_err());
+    stop.cancel();
+    timeout(LIMIT, task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn base_stalled_snapshot_expires_from_commit_without_admitting_sessions() -> Result<()> {
+    check_stalled_snapshot(8453).await
+}
+
+#[tokio::test]
+async fn ethereum_stalled_snapshot_expires_from_commit_without_admitting_sessions() -> Result<()> {
+    check_stalled_snapshot(1).await
+}
+
+async fn check_stalled_snapshot(chain_id: u64) -> Result<()> {
+    let (service, _, observer) = active_writer(chain_id).await?;
+    let (mut sessions, task) = supervise(&service, CancellationToken::new());
+    let fresh = trigger_gap(&mut sessions).await?;
+    observer.observe_for_test(head(13));
+    fresh.send(Ok(snapshot(13))).await?;
+    wait_for_committed_recovery(&service, 13, LIMIT).await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let err = timeout(LIMIT, task)
+        .await??
+        .err()
+        .ok_or_else(|| anyhow!("expected snapshot timeout"))?;
+    assert!(err.to_string().contains("snapshot export budget"), "{err}");
+    assert!(service.create_snapshot_session(LIMIT).await?.is_none());
+    assert!(sessions.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn base_export_uses_committed_boundary_during_lease_renewal() -> Result<()> {
+    check_export_during_renewal(8453).await
+}
+
+#[tokio::test]
+async fn ethereum_export_uses_committed_boundary_during_lease_renewal() -> Result<()> {
+    check_export_during_renewal(1).await
+}
+
+async fn check_export_during_renewal(chain_id: u64) -> Result<()> {
+    let (service, writer, observer) = active_writer(chain_id).await?;
+    let _committed = service.begin_raw_resync().await?;
+    service.mark_upstream_connected().await;
+    observer.observe_for_test(head(13));
+    service.apply_feed_message(&snapshot(13)).await?;
+    wait_for_committed_recovery(&service, 13, LIMIT).await?;
+
+    // Let export pass its mode check but hold it before the boundary capture.
+    let gate = service.lifecycle_gate.lock().await;
+    let mut export = Box::pin(BroadcasterServiceState::run_snapshot_export_preflight(
+        std::slice::from_ref(&service),
+    ));
+    assert!(futures::poll!(&mut export).is_pending());
+
+    // Stall the renewal after it has acquired the publisher's state lock.
+    let redis = writer.inner.lock().await;
+    let mut heartbeat = Box::pin(service.broadcast_heartbeat());
+    assert!(futures::poll!(&mut heartbeat).is_pending());
+    drop(gate);
+    assert!(futures::poll!(&mut export).is_pending());
+    drop(redis);
+
+    timeout(LIMIT, heartbeat).await??;
+    timeout(LIMIT, export).await??;
+    let boundary = service.redis_publisher.replay_boundary().await?;
+    let artifact = service.snapshot_artifact.read().await;
+    let artifact = artifact
+        .as_ref()
+        .ok_or_else(|| anyhow!("snapshot was not installed"))?;
+    assert_eq!(artifact.redis_replay_boundary, boundary);
+    assert!(service.raw_resync_ready().await);
+    Ok(())
+}
+
+#[tokio::test]
 async fn commit_alone_does_not_admit_sessions_before_snapshot_installation() -> Result<()> {
     let (service, _, observer) = active_writer(8453).await?;
-    service.begin_raw_resync().await?;
+    let _committed = service.begin_raw_resync().await?;
     service.mark_upstream_connected().await;
     observer.observe_for_test(head(13));
     service.apply_feed_message(&snapshot(13)).await?;
@@ -445,10 +568,10 @@ async fn commit_alone_does_not_admit_sessions_before_snapshot_installation() -> 
         service.status_snapshot().await.readiness,
         BroadcasterReadiness::UpstreamRecovering
     );
-    assert!(!service.raw_resync_committed().await);
+    assert!(!service.raw_resync_ready().await);
     assert!(service.create_snapshot_session(LIMIT).await?.is_none());
     BroadcasterServiceState::run_snapshot_export_preflight(std::slice::from_ref(&service)).await?;
-    assert!(service.raw_resync_committed().await);
+    assert!(service.raw_resync_ready().await);
     Ok(())
 }
 

@@ -19,6 +19,11 @@ use super::{
     StreamSupervisorConfig,
 };
 
+// Snapshot installation has its own deadline from the Redis commit. It
+// includes any time queued behind an export that was already in progress.
+const SNAPSHOT_EXPORT_BUDGET: Duration = Duration::from_secs(30);
+const RECHECK_INTERVAL: Duration = Duration::from_millis(50);
+
 pub(crate) async fn supervise_raw_stream<F, Fut, S>(
     build: F,
     health: Arc<StreamHealth>,
@@ -72,16 +77,21 @@ where
     let pause_epoch = controls.service.shared_publisher_pause_epoch();
     let mut previous: Option<oneshot::Receiver<()>> = None;
     loop {
-        // One deadline covers fencing, teardown, bootstrap, and publication.
+        // The commit deadline covers fencing, teardown, bootstrap, and publication.
         // The socket can have dropped before the first observable gap.
         let started = Instant::now();
         let old = previous.take();
-        let resyncing = old.is_some();
-        if resyncing {
-            timeout_at(started + policy.budget, controls.service.begin_raw_resync())
-                .await
-                .context("Raw resync could not fence the old feed in time")??;
-        }
+        let commit = if old.is_some() {
+            let committed = timeout_at(
+                started + policy.commit_budget,
+                controls.service.begin_raw_resync(),
+            )
+            .await
+            .context("Raw resync could not fence the old feed in time")??;
+            Some(committed)
+        } else {
+            None
+        };
         let connect = async {
             if let Some(stopped) = old {
                 stopped
@@ -119,10 +129,10 @@ where
             Ok::<_, anyhow::Error>((completion, Some(stopped)))
         };
         tokio::pin!(session);
-        let (completion, stopped) = if resyncing {
+        let (completion, stopped) = if let Some(committed) = commit {
             tokio::select! {
                 biased;
-                result = wait_for_commit(controls, started, policy) => {
+                result = wait_for_ready(controls, started, policy, committed) => {
                     result?;
                     session.await?
                 }
@@ -145,27 +155,50 @@ where
     }
 }
 
-async fn wait_for_commit(
+async fn wait_for_ready(
     controls: &BroadcasterStreamControls,
     started: Instant,
     policy: RawResyncPolicy,
+    committed: oneshot::Receiver<Instant>,
 ) -> Result<()> {
-    timeout_at(started + policy.budget, async {
+    let deadline = started + policy.commit_budget;
+    let commit = timeout_at(deadline, committed);
+    tokio::pin!(commit);
+    let committed_at = loop {
+        tokio::select! {
+            biased;
+            result = &mut commit => break result
+                .context("Raw replacement did not commit within the gap budget")?
+                .context("Raw recovery ended without a commit")?,
+            result = async {
+                sleep(RECHECK_INTERVAL).await;
+                controls.service.recheck_raw_reference().await
+            } => result?,
+        }
+    };
+    anyhow::ensure!(
+        committed_at <= deadline,
+        "Raw replacement committed after the gap budget"
+    );
+    timeout_at(committed_at + SNAPSHOT_EXPORT_BUDGET, async {
         loop {
-            sleep(Duration::from_millis(50)).await;
             controls.service.recheck_raw_reference().await?;
-            if controls.service.raw_resync_committed().await {
+            if controls.service.raw_resync_ready().await {
                 break Ok::<_, anyhow::Error>(());
             }
+            sleep(RECHECK_INTERVAL).await;
         }
     })
     .await
-    .context("Raw replacement did not commit, export a covering snapshot and become ready within the gap budget")??;
+    .context("Raw replacement did not install a covering snapshot and become ready within the snapshot export budget")??;
     controls.service.finish_raw_resync();
+    let ready = Instant::now();
     info!(
         event = policy.committed,
         chain_id = controls.service.chain_id(),
-        gap_to_ready_ms = started.elapsed().as_millis() as u64,
+        gap_to_commit_ms = (committed_at - started).as_millis() as u64,
+        commit_to_ready_ms = (ready - committed_at).as_millis() as u64,
+        gap_to_ready_ms = (ready - started).as_millis() as u64,
         "Raw writer ready in the same generation"
     );
     Ok(())
