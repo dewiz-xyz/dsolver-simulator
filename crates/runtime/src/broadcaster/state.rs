@@ -867,6 +867,26 @@ impl BroadcasterSnapshotCache {
         source: BroadcasterSnapshotSource,
         max_payload_bytes: usize,
     ) -> Result<BroadcasterSnapshotExport> {
+        let export = self.assemble_snapshot_source(source, max_payload_bytes)?;
+        for (index, payload) in export.payloads.iter().enumerate() {
+            ensure_payload_fits(
+                &export.stream_id,
+                index as u64 + 1,
+                payload,
+                max_payload_bytes,
+            )
+            .with_context(|| format!("snapshot payload {index} exceeds byte cap"))?;
+        }
+        Ok(export)
+    }
+
+    // Packers enforce chunk bounds. The caller must validate the final envelopes
+    // once the stream's full backend set and message sequences are known.
+    pub(super) fn assemble_snapshot_source(
+        &self,
+        source: BroadcasterSnapshotSource,
+        max_payload_bytes: usize,
+    ) -> Result<BroadcasterSnapshotExport> {
         let snapshot_id = source.snapshot_id;
         let stream_id = source.stream_id;
         let chunks = build_snapshot_chunks(
@@ -892,11 +912,6 @@ impl BroadcasterSnapshotCache {
         payloads.push(BroadcasterPayload::SnapshotEnd(
             BroadcasterSnapshotEnd::new(snapshot_id.clone()),
         ));
-        for (index, payload) in payloads.iter().enumerate() {
-            ensure_payload_fits(&stream_id, index as u64 + 1, payload, max_payload_bytes)
-                .with_context(|| format!("snapshot payload {index} exceeds byte cap"))?;
-        }
-
         Ok(BroadcasterSnapshotExport {
             stream_id,
             snapshot_id,
@@ -1895,17 +1910,29 @@ fn build_partition_snapshot_chunks(
 
     if !partition.messages.is_empty() {
         let mut messages = Vec::new();
+        let mut chunk_bytes = 0usize;
         for message in &partition.messages {
             let fragments = split_protocol_message_for_snapshot(ctx, message, &sync_statuses)?;
-            for fragment in fragments {
+            for fragment in fragments.messages {
+                // Each standalone envelope pays for framing (more than the comma
+                // between messages) and the widest chunk index and sequence.
+                // Sum those bounds, measuring the actual prefix only near the cap.
+                let bound = chunk_bytes.checked_add(fragments.largest_bytes);
+                if let Some(bytes) = bound.filter(|&bytes| bytes <= ctx.max_payload_bytes) {
+                    messages.push(fragment);
+                    chunk_bytes = bytes;
+                    continue;
+                }
                 let mut candidate = messages.clone();
                 candidate.push(fragment.clone());
-                if ctx.messages_fit(
+                let measured = ctx.messages_size(
                     base_chunk_index + chunks.len(),
-                    candidate.clone(),
+                    candidate,
                     sync_statuses.clone(),
-                )? {
-                    messages = candidate;
+                )?;
+                if measured <= ctx.max_payload_bytes {
+                    messages.push(fragment);
+                    chunk_bytes = measured;
                     continue;
                 }
 
@@ -1921,6 +1948,7 @@ fn build_partition_snapshot_chunks(
                     std::mem::take(&mut messages),
                     std::mem::take(&mut sync_statuses),
                 )?);
+                chunk_bytes = fragments.largest_bytes;
                 messages.push(fragment);
             }
         }
@@ -1967,21 +1995,25 @@ fn build_partition_snapshot_chunks(
     Ok(chunks)
 }
 
+struct SnapshotFragments {
+    messages: Vec<BroadcasterProtocolMessage>,
+    largest_bytes: usize,
+}
+
 fn split_protocol_message_for_snapshot(
     ctx: &SnapshotChunkBuildContext<'_>,
     message: &BroadcasterProtocolMessage,
     sync_statuses: &BTreeMap<String, BroadcasterProtocolSyncStatus>,
-) -> Result<Vec<BroadcasterProtocolMessage>> {
-    if message.message.snapshots.vm_storage.is_empty()
-        && ctx.messages_fit(
-            WORST_CASE_SNAPSHOT_CHUNK_INDEX,
-            vec![message.clone()],
-            sync_statuses.clone(),
-        )?
-    {
-        let fragments = vec![message.clone()];
-        log_protocol_snapshot_export(ctx, message, sync_statuses, &fragments)?;
-        return Ok(fragments);
+) -> Result<SnapshotFragments> {
+    if message.message.snapshots.vm_storage.is_empty() {
+        let bytes = ctx.raw_fragment_size(message.clone(), sync_statuses, true)?;
+        if bytes <= ctx.max_payload_bytes {
+            log_protocol_snapshot_export(ctx, message, 1, bytes);
+            return Ok(SnapshotFragments {
+                messages: vec![message.clone()],
+                largest_bytes: bytes,
+            });
+        }
     }
 
     let mut states = ProtocolFragmentBuilder::new(ctx, message, sync_statuses, true);
@@ -2017,9 +2049,19 @@ fn split_protocol_message_for_snapshot(
         split_protocol_tail_for_snapshot(ctx, message, sync_statuses, fragments.is_empty())?;
     fragments.extend(tail_fragments);
 
-    log_protocol_snapshot_export(ctx, message, sync_statuses, &fragments)?;
-
-    Ok(fragments)
+    let mut largest_bytes = 0;
+    for (index, fragment) in fragments.iter().enumerate() {
+        largest_bytes = largest_bytes.max(ctx.raw_fragment_size(
+            fragment.clone(),
+            sync_statuses,
+            index == 0,
+        )?);
+    }
+    log_protocol_snapshot_export(ctx, message, fragments.len(), largest_bytes);
+    Ok(SnapshotFragments {
+        messages: fragments,
+        largest_bytes,
+    })
 }
 
 fn split_protocol_tail_for_snapshot(
@@ -2354,17 +2396,9 @@ fn log_residual_fields(message: &BroadcasterProtocolMessage) {
 fn log_protocol_snapshot_export(
     ctx: &SnapshotChunkBuildContext<'_>,
     message: &BroadcasterProtocolMessage,
-    sync_statuses: &BTreeMap<String, BroadcasterProtocolSyncStatus>,
-    fragments: &[BroadcasterProtocolMessage],
-) -> Result<()> {
-    let mut largest_fragment_bytes = 0usize;
-    for (index, fragment) in fragments.iter().enumerate() {
-        largest_fragment_bytes = largest_fragment_bytes.max(ctx.raw_fragment_size(
-            fragment.clone(),
-            sync_statuses,
-            index == 0,
-        )?);
-    }
+    fragment_count: usize,
+    largest_fragment_bytes: usize,
+) {
     let residual_entry_count = raw_residue_entry_count(&message.message);
     if residual_entry_count > 0 {
         log_residual_fields(message);
@@ -2373,13 +2407,12 @@ fn log_protocol_snapshot_export(
         event = "broadcaster_snapshot_protocol_export",
         protocol = %message.protocol,
         largest_fragment_bytes,
-        fragment_count = fragments.len(),
+        fragment_count,
         max_payload_bytes = ctx.max_payload_bytes,
         residual_entry_count,
         state_count = message.message.snapshots.states.len(),
         "broadcaster_snapshot_protocol_export"
     );
-    Ok(())
 }
 
 fn empty_protocol_fragment(
@@ -2587,8 +2620,6 @@ impl SnapshotChunkBuildContext<'_> {
         sync_statuses: &BTreeMap<String, BroadcasterProtocolSyncStatus>,
         include_sync_statuses: bool,
     ) -> Result<usize> {
-        #[cfg(test)]
-        SIZE_PROBES.with(|count| count.set(count.get() + 1));
         self.messages_size(
             WORST_CASE_SNAPSHOT_CHUNK_INDEX,
             vec![message],
@@ -2600,22 +2631,14 @@ impl SnapshotChunkBuildContext<'_> {
         )
     }
 
-    fn messages_fit(
-        &self,
-        chunk_index: usize,
-        messages: Vec<BroadcasterProtocolMessage>,
-        sync_statuses: BTreeMap<String, BroadcasterProtocolSyncStatus>,
-    ) -> Result<bool> {
-        self.messages_size(chunk_index, messages, sync_statuses)
-            .map(|size| size <= self.max_payload_bytes)
-    }
-
     fn messages_size(
         &self,
         chunk_index: usize,
         messages: Vec<BroadcasterProtocolMessage>,
         sync_statuses: BTreeMap<String, BroadcasterProtocolSyncStatus>,
     ) -> Result<usize> {
+        #[cfg(test)]
+        SIZE_PROBES.with(|count| count.set(count.get() + 1));
         self.chunk_size(self.messages_chunk(chunk_index, messages, sync_statuses)?)
     }
 
@@ -3121,6 +3144,73 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn intact_protocols_need_only_one_size_probe_each() -> Result<()> {
+        let messages = ["uniswap_v2", "uniswap_v3", "uniswap_v4"]
+            .into_iter()
+            .map(|protocol| {
+                BroadcasterProtocolMessage::new(
+                    protocol,
+                    SynchronizerState::Ready(block_header(10, 1)),
+                    raw_snapshot_message(protocol, block_header(10, 1), 3),
+                )
+            })
+            .collect::<Vec<_>>();
+        let partition = super::BroadcasterPartitionState {
+            sync_statuses: messages
+                .iter()
+                .map(|m| {
+                    (
+                        m.protocol.clone(),
+                        super::BroadcasterProtocolSyncStatus::from_synchronizer_state(
+                            &m.sync_state,
+                        ),
+                    )
+                })
+                .collect(),
+            messages: messages.clone(),
+            ..Default::default()
+        };
+        let ctx = snapshot_chunk_build_context(8_388_608);
+        super::SIZE_PROBES.with(|count| count.set(0));
+        let chunks = super::build_partition_snapshot_chunks(&ctx, &partition, 10)?;
+        let [chunk] = chunks.as_slice() else {
+            return Err(anyhow!("expected one chunk"));
+        };
+        let [raw] = chunk.partitions.as_slice() else {
+            return Err(anyhow!("expected one partition"));
+        };
+        assert_eq!(chunk.chunk_index, 10);
+        assert_eq!(raw.messages, messages);
+        assert_eq!(
+            super::SIZE_PROBES.with(std::cell::Cell::get),
+            messages.len()
+        );
+
+        // The actual combined envelope fits exactly even when adding the
+        // independent worst-case envelopes would put us over the limit.
+        let exact = ctx.chunk_size(chunk.clone())?;
+        for (cap, expected) in [(exact, 1), (exact - 1, 2)] {
+            let ctx = snapshot_chunk_build_context(cap);
+            let packed = super::build_partition_snapshot_chunks(&ctx, &partition, 10)?;
+            assert_eq!(packed.len(), expected);
+            let mut restored = Vec::new();
+            for (i, chunk) in packed.into_iter().enumerate() {
+                for raw in &chunk.partitions {
+                    if i == 0 {
+                        assert_eq!(raw.sync_statuses, partition.sync_statuses);
+                    } else {
+                        assert!(raw.sync_statuses.is_empty());
+                    }
+                }
+                assert!(ctx.chunk_size(chunk.clone())? <= cap);
+                restored.extend(chunk.partitions.into_iter().flat_map(|p| p.messages));
+            }
+            assert_eq!(restored, messages);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn cache_splits_raw_snapshot_message_by_serialized_payload_bytes() -> Result<()> {
         let cache = BroadcasterSnapshotCache::new(1, vec![BroadcasterBackend::Native]);
@@ -3184,7 +3274,10 @@ mod tests {
         assert!(size_at_worst > size_at_zero);
 
         let capped_ctx = snapshot_chunk_build_context(size_at_zero);
-        assert!(capped_ctx.messages_fit(0, vec![message.clone()], BTreeMap::new())?);
+        assert_eq!(
+            capped_ctx.messages_size(0, vec![message.clone()], BTreeMap::new())?,
+            size_at_zero
+        );
         assert!(!capped_ctx.raw_fragment_fits(message, &sync_statuses, false)?);
         Ok(())
     }
@@ -3500,7 +3593,8 @@ mod tests {
         let whole = sizing.raw_fragment_size(message.clone(), &statuses, false)?;
         let ctx = snapshot_chunk_build_context(whole / 3);
         super::SIZE_PROBES.with(|count| count.set(0));
-        let fragments = super::split_protocol_message_for_snapshot(&ctx, &message, &statuses)?;
+        let fragments =
+            super::split_protocol_message_for_snapshot(&ctx, &message, &statuses)?.messages;
         let probes = super::SIZE_PROBES.with(std::cell::Cell::get);
         eprintln!("snapshot sizing probes={probes}");
         assert!(probes < 64, "expected bounded range probes, saw {probes}");
@@ -3598,9 +3692,9 @@ mod tests {
         let ctx = snapshot_chunk_build_context(single_size + 64);
 
         let fragments =
-            super::split_protocol_message_for_snapshot(&ctx, &message, &BTreeMap::new())?;
+            super::split_protocol_message_for_snapshot(&ctx, &message, &BTreeMap::new())?.messages;
         let repeated =
-            super::split_protocol_message_for_snapshot(&ctx, &message, &BTreeMap::new())?;
+            super::split_protocol_message_for_snapshot(&ctx, &message, &BTreeMap::new())?.messages;
 
         assert!(fragments.len() > 1);
         for (index, fragment) in fragments.iter().enumerate() {
@@ -3650,7 +3744,8 @@ mod tests {
             let ctx = snapshot_chunk_build_context_for_backend(whole / 3, backend);
 
             let fragments =
-                super::split_protocol_message_for_snapshot(&ctx, &message, &BTreeMap::new())?;
+                super::split_protocol_message_for_snapshot(&ctx, &message, &BTreeMap::new())?
+                    .messages;
             assert!(fragments.len() > 1, "the cap forces a split");
 
             let mut reassembly = RawSnapshotReassembly::default();
@@ -3698,7 +3793,7 @@ mod tests {
         let ctx = snapshot_chunk_build_context(cap);
 
         let fragments =
-            super::split_protocol_message_for_snapshot(&ctx, &message, &BTreeMap::new())?;
+            super::split_protocol_message_for_snapshot(&ctx, &message, &BTreeMap::new())?.messages;
 
         assert!(fragments.len() > 1);
         let mut actual_new_tokens = HashMap::new();

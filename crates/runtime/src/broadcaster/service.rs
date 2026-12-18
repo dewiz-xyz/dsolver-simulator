@@ -2276,10 +2276,12 @@ impl BroadcasterServiceState {
             };
 
             let (artifact, largest_payload_bytes) = tokio::task::spawn_blocking(move || {
+                // build_snapshot_artifact measures and caps every final envelope
+                // after the merge assigns chunk indices and message sequences.
                 let exports = captured
                     .into_iter()
                     .map(|(cache, source, max_payload_bytes)| {
-                        cache.export_snapshot_source(source, max_payload_bytes)
+                        cache.assemble_snapshot_source(source, max_payload_bytes)
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let export = combine_snapshot_exports(chain_id, exports)?;
@@ -5911,6 +5913,35 @@ mod tests {
 
         assert!(format!("{error:#}").contains("failed to publish accepted broadcaster delta"));
         assert!(publisher.status_snapshot().await.replay_boundary.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_artifact_enforces_byte_cap_after_combining_backends() -> Result<()> {
+        let mut exports = Vec::new();
+        let mut limit = 0;
+        for backend in [BroadcasterBackend::Native, BroadcasterBackend::Vm] {
+            let mut export = snapshot_export();
+            let Some(BroadcasterPayload::SnapshotStart(start)) = export.payloads.first_mut() else {
+                return Err(anyhow!("expected snapshot_start"));
+            };
+            start.backends.push(backend);
+            let (_, largest) =
+                super::build_snapshot_artifact(1, export.clone(), replay_boundary())?;
+            limit = limit.max(largest);
+            exports.push(export);
+        }
+        for export in &mut exports {
+            export.max_payload_bytes = limit;
+            super::build_snapshot_artifact(1, export.clone(), replay_boundary())?;
+        }
+        let combined = super::combine_snapshot_exports(1, exports)?;
+        let Err(error) = super::build_snapshot_artifact(1, combined, replay_boundary()) else {
+            return Err(anyhow!(
+                "expected combined snapshot_start to exceed the byte cap"
+            ));
+        };
+        assert!(error.to_string().contains("snapshot payload 0"));
         Ok(())
     }
 
