@@ -9,7 +9,7 @@ use alloy_primitives::keccak256;
 use anyhow::{Context, Result};
 use futures::FutureExt;
 use state_history::{CheckpointKind, StreamPosition};
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{oneshot, Mutex, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::warn;
@@ -22,7 +22,7 @@ use crate::broadcaster::redis_publisher::{
     format_redis_snapshot_id, format_redis_stream_id, BroadcasterDeploymentPhase,
     BroadcasterRecoveryTransaction, BroadcasterRedisPublisher, BroadcasterRedisPublisherMode,
     OversizedRedisEntry, RecoveryCommitAdoptionUncertain, RecoveryPublicationCancelled,
-    STARTUP_HANDOFF_ABORT_AFTER,
+    STARTUP_HANDOFF_ABORT_AFTER, STATUS_VERIFY_TIMEOUT,
 };
 use crate::broadcaster::state::{
     combine_snapshot_exports, BroadcasterReadiness, BroadcasterRecoverySource,
@@ -261,6 +261,7 @@ impl RecoveryPublicationPhase {
 struct RecoveryPublicationState {
     work_id: u64,
     phase: RecoveryPublicationPhase,
+    base_resync_commit: Option<oneshot::Sender<Instant>>,
     local_failures: u8,
     started_at: Instant,
     warned: bool,
@@ -289,6 +290,7 @@ impl Default for RecoveryPublicationState {
         Self {
             work_id: 0,
             phase: RecoveryPublicationPhase::Idle,
+            base_resync_commit: None,
             local_failures: 0,
             started_at: Instant::now(),
             warned: false,
@@ -626,7 +628,7 @@ impl BroadcasterServiceState {
 
     // The caller owns the raw stream. Never turn a passive warmup, writer
     // handoff, or an in-flight recovery failure into a second publication.
-    pub(crate) async fn begin_base_resync(&self) -> Result<()> {
+    pub(crate) async fn begin_base_resync(&self) -> Result<oneshot::Receiver<Instant>> {
         let _gate = self.lifecycle_gate.lock().await;
         anyhow::ensure!(
             self.chain_id() == 8453
@@ -647,7 +649,12 @@ impl BroadcasterServiceState {
         self.cache
             .begin_verified_replacement(observer, self.required_protocols.clone())
             .await;
-        self.redis_publisher.verify_active_writer().await
+        self.redis_publisher.verify_active_writer().await?;
+        // Arm this gap under the lifecycle gate. A previous recovery's status
+        // must never start the new export deadline.
+        let (commit, committed) = oneshot::channel();
+        self.recovery_publication.lock().await.base_resync_commit = Some(commit);
+        Ok(committed)
     }
 
     pub(crate) async fn recheck_base_reference(&self) -> Result<()> {
@@ -663,7 +670,7 @@ impl BroadcasterServiceState {
         Ok(())
     }
 
-    pub(crate) async fn base_resync_committed(&self) -> bool {
+    pub(crate) async fn base_resync_ready(&self) -> bool {
         let status = self.status_snapshot().await;
         status.readiness == BroadcasterReadiness::Ready
             && status.recovery.last_outcome == Some("committed")
@@ -1723,6 +1730,9 @@ impl BroadcasterServiceState {
         // any pending refresh for a revert buffered during recovery.
         self.snapshot_refresh
             .observe_commit(self.base_resync_active());
+        if let Some(commit) = recovery.base_resync_commit.take() {
+            let _ = commit.send(Instant::now());
+        }
         drop(recovery);
         emit_broadcaster_recovery_outcome(
             "committed",
@@ -2232,10 +2242,16 @@ impl BroadcasterServiceState {
                 let Some(raw_source) = raw.cache.pin_snapshot_source().await else {
                     return Ok(None);
                 };
-                let publisher = services[0].redis_publisher.status_snapshot().await;
-                let boundary = publisher.replay_boundary.ok_or_else(|| {
-                    anyhow::anyhow!("active Redis replay boundary is unavailable")
-                })?;
+                // A lease renewal can hold the publisher lock and make status
+                // fall back to a boundary cached before the recovery commit.
+                let boundary = tokio::time::timeout(
+                    STATUS_VERIFY_TIMEOUT,
+                    raw.redis_publisher.replay_boundary(),
+                )
+                .await
+                .context(
+                    "timed out verifying the active Redis replay boundary for snapshot export",
+                )??;
                 let chain_id = services[0].cache.chain_id();
                 let mut captured = vec![(
                     services[0].cache.clone(),

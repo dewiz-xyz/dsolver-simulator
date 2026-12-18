@@ -20,6 +20,10 @@ use super::{
 // Starts when the broadcaster rejects a gap. The upstream socket may have
 // dropped earlier, so this is a fallback deadline, not a reset-to-ready SLA.
 const RESYNC_BUDGET: Duration = Duration::from_secs(20);
+// A Base export alone can take 17s at p95. Start this clock at the commit
+// that wakes the exporter, including any time waiting for it to become free.
+const SNAPSHOT_EXPORT_BUDGET: Duration = Duration::from_secs(30);
+const RECHECK_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(crate) async fn supervise_base_raw_stream<F, Fut, S>(
     build: F,
@@ -71,15 +75,17 @@ where
     loop {
         let started = Instant::now();
         let old = previous.take();
-        let resyncing = old.is_some();
-        if resyncing {
-            timeout_at(
+        let commit = if old.is_some() {
+            let committed = timeout_at(
                 started + RESYNC_BUDGET,
                 controls.service.begin_base_resync(),
             )
             .await
             .context("Base resync could not fence the old feed in time")??;
-        }
+            Some(committed)
+        } else {
+            None
+        };
         let connect = async {
             if let Some(stopped) = old {
                 stopped
@@ -117,10 +123,10 @@ where
             Ok::<_, anyhow::Error>((completion, Some(stopped)))
         };
         tokio::pin!(session);
-        let (completion, stopped) = if resyncing {
+        let (completion, stopped) = if let Some(committed) = commit {
             tokio::select! {
                 biased;
-                result = wait_for_commit(controls, started) => {
+                result = wait_for_ready(controls, started, committed) => {
                     result?;
                     session.await?
                 }
@@ -142,22 +148,48 @@ where
     }
 }
 
-async fn wait_for_commit(controls: &BroadcasterStreamControls, started: Instant) -> Result<()> {
-    timeout_at(started + RESYNC_BUDGET, async {
+async fn wait_for_ready(
+    controls: &BroadcasterStreamControls,
+    started: Instant,
+    committed: oneshot::Receiver<Instant>,
+) -> Result<()> {
+    let deadline = started + RESYNC_BUDGET;
+    let commit = timeout_at(deadline, committed);
+    tokio::pin!(commit);
+    let committed_at = loop {
+        tokio::select! {
+            biased;
+            result = &mut commit => break result
+                .context("Base replacement did not commit within the gap budget")?
+                .context("Base recovery ended without a commit")?,
+            result = async {
+                sleep(RECHECK_INTERVAL).await;
+                controls.service.recheck_base_reference().await
+            } => result?,
+        }
+    };
+    anyhow::ensure!(
+        committed_at <= deadline,
+        "Base replacement committed after the gap budget"
+    );
+    timeout_at(committed_at + SNAPSHOT_EXPORT_BUDGET, async {
         loop {
-            sleep(Duration::from_millis(50)).await;
             controls.service.recheck_base_reference().await?;
-            if controls.service.base_resync_committed().await {
+            if controls.service.base_resync_ready().await {
                 break Ok::<_, anyhow::Error>(());
             }
+            sleep(RECHECK_INTERVAL).await;
         }
     })
     .await
-    .context("Base replacement did not commit, export a covering snapshot and become ready within the gap budget")??;
+    .context("Base replacement did not install a covering snapshot and become ready within the snapshot export budget")??;
     controls.service.finish_base_resync();
+    let ready = Instant::now();
     info!(
         event = "tycho_base_resync_committed",
-        gap_to_ready_ms = started.elapsed().as_millis() as u64,
+        gap_to_commit_ms = (committed_at - started).as_millis() as u64,
+        commit_to_ready_ms = (ready - committed_at).as_millis() as u64,
+        gap_to_ready_ms = (ready - started).as_millis() as u64,
         "Base writer ready in the same generation"
     );
     Ok(())
