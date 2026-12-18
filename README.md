@@ -157,6 +157,16 @@ Broadcaster deployments use four modes:
 
 Redis append and snapshot-session creation are fenced so stale writers cannot publish after promotion. A same-process reconnect keeps the writer generation and publishes a private full-replacement recovery transaction through the existing Redis stream. Consumers expose that replacement only after its commit, then apply ordered catch-up entries. Invalid, incomplete, or trimmed recovery data fails closed and falls back to a fresh HTTP bootstrap. Each simulator uses its own `XREAD` position; the design does not use Redis consumer groups or per-deployment stream keys.
 
+### Base Tycho discontinuities
+
+On Base the raw client spreads resubscription snapshot requests over at most five seconds. A header gap with snapshot data on a bootstrapped active writer discards the triggering message and retires the entire Tycho runtime. The existing ECS process keeps its Redis lease and RFQ feeds. A fresh Tycho builder starts only after the old runtime has stopped. New snapshot sessions and raw heartbeats are withheld during the rebuild.
+
+A replacement starts empty. If subscriptions start at different heights, the broadcaster checks every intervening block and parent hash before requesting all initial snapshots at the highest starting block. This prevents Tycho from merging away the headers needed to distinguish catch-up from a gap. Every configured protocol has to provide fresh state and agree on a complete block and hash confirmed by a fresh chain-head observation. The broadcaster checks for RPC catch-up between feed messages. Fenced Redis recovery publishes the snapshot and ordered catch-up updates under the same writer generation.
+
+Base has 20 seconds from gap detection to rebuild and commit to Redis. The commit wakes the exporter and starts a separate 30-second window to install a covering snapshot and reach readiness. The exporter verifies the replay boundary under the writer lock, so a concurrent lease renewal cannot supply a cached pre-gap position. New sessions stay closed until both checks pass. A second discontinuity, loss of writer authority or either timeout triggers process exit. Ethereum retains the existing one-shot lifecycle.
+
+Measure from the Tycho WebSocket error to the **tycho_base_resync_committed** log event. Its **gap_to_ready_ms** field starts later, at **tycho_base_resync_started**, when the broadcaster detects the gap. Use **gap_to_commit_ms** and **commit_to_ready_ms** to distinguish rebuild time from snapshot and readiness time. Check consumer world age and solve completion separately.
+
 ## API Surface
 
 - `POST /simulate` returns per-pool quotes across the requested amounts plus `meta` describing quote completeness, failures, and readiness-adjacent request outcomes.

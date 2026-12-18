@@ -23,7 +23,7 @@ use tycho_simulation::{
     },
 };
 
-use crate::chain_head::{ChainHeadAgreement, ChainHeadSnapshot};
+use crate::chain_head::{ChainHeadAgreement, ChainHeadObserver, ChainHeadSnapshot};
 use crate::models::tokens::TokenStore;
 
 use simulator_core::broadcaster::{
@@ -394,11 +394,53 @@ struct BroadcasterSnapshotCacheData {
     next_recovery_id: u64,
 }
 
+#[derive(Debug)]
+pub(crate) struct TychoHeaderGap;
+
+impl std::fmt::Display for TychoHeaderGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tycho header gap requires reconnect and a fresh authoritative replacement")
+    }
+}
+
+impl std::error::Error for TychoHeaderGap {}
+
+#[derive(Debug, Clone)]
+struct ReplacementReference {
+    observer: ChainHeadObserver,
+    required: BTreeMap<BroadcasterBackend, Vec<ProtocolKind>>,
+}
+
+impl ReplacementReference {
+    fn matches(
+        &self,
+        candidates: &BTreeMap<BroadcasterBackend, BroadcasterPartitionState>,
+    ) -> bool {
+        let heads = complete_partition_heads(candidates, &self.required);
+        let observation = self.observer.snapshot();
+        !heads.is_empty()
+            && heads
+                .values()
+                .all(|head| observation.agreement(head.as_ref()) == ChainHeadAgreement::Matches)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct UpstreamReplacementState {
+    reference: Option<ReplacementReference>,
     id: u64,
     started_at: Instant,
     candidates: BTreeMap<BroadcasterBackend, BroadcasterPartitionState>,
+}
+
+impl UpstreamReplacementState {
+    fn ready(&self, expected_protocols: &BTreeSet<String>) -> bool {
+        replacement_is_aligned(&self.candidates, expected_protocols)
+            && self
+                .reference
+                .as_ref()
+                .is_none_or(|reference| reference.matches(&self.candidates))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -498,6 +540,19 @@ impl BroadcasterSnapshotCache {
     }
 
     pub async fn begin_same_generation_recovery(&self) {
+        self.begin_empty_replacement(None).await;
+    }
+
+    pub(crate) async fn begin_verified_replacement(
+        &self,
+        observer: ChainHeadObserver,
+        required: BTreeMap<BroadcasterBackend, Vec<ProtocolKind>>,
+    ) {
+        self.begin_empty_replacement(Some(ReplacementReference { observer, required }))
+            .await;
+    }
+
+    async fn begin_empty_replacement(&self, reference: Option<ReplacementReference>) {
         let mut guard = self.inner.write().await;
         // Pending candidates chain from the previous connection; the reconnect
         // stream re-delivers full snapshots, so stale candidates must not survive
@@ -509,6 +564,7 @@ impl BroadcasterSnapshotCache {
             id,
             started_at: Instant::now(),
             candidates: BTreeMap::new(),
+            reference,
         });
         info!(
             event = "broadcaster_upstream_recovery_started",
@@ -517,6 +573,23 @@ impl BroadcasterSnapshotCache {
             reason = "stream_discontinuity",
             "Starting same-generation recovery after the upstream stream became invalid"
         );
+    }
+
+    // RPC and the feed advance independently. Recheck the very same candidate
+    // between messages, otherwise consistently faster Tycho blocks can leave
+    // the reference one block behind at *every* stage_feed_message call.
+    pub(crate) async fn confirm_waiting_replacement(&self) -> Option<BroadcasterRecoverySource> {
+        let mut guard = self.inner.write().await;
+        let pending = guard.replacement.as_ref()?;
+        if pending.reference.is_none() || !pending.ready(&guard.expected_protocols) {
+            return None;
+        }
+        let pending = guard.replacement.take()?;
+        guard.partitions = pending.candidates;
+        Some(BroadcasterRecoverySource {
+            recovery_id: pending.id,
+            partitions: guard.partitions.clone(),
+        })
     }
 
     pub async fn begin_same_generation_recovery_from_current(&self) {
@@ -530,6 +603,7 @@ impl BroadcasterSnapshotCache {
             id,
             started_at: Instant::now(),
             candidates: guard.partitions.clone(),
+            reference: None,
         });
         info!(
             event = "broadcaster_upstream_recovery_started",
@@ -618,6 +692,14 @@ impl BroadcasterSnapshotCache {
         &self,
         feed: &FeedMessage<BlockHeader>,
     ) -> Result<BroadcasterStagedUpdate> {
+        self.stage_session_update(feed, false).await
+    }
+
+    pub(crate) async fn stage_session_update(
+        &self,
+        feed: &FeedMessage<BlockHeader>,
+        resync_active: bool,
+    ) -> Result<BroadcasterStagedUpdate> {
         let message = BroadcasterUpdateMessage::from_tycho_feed_message(feed)?;
         ensure_configured_update_backends(&message, &self.configured_backends)?;
         // Replacement compaction clears delta tokens, so retain them from the accepted input.
@@ -633,14 +715,15 @@ impl BroadcasterSnapshotCache {
         let next_recovery_id = guard.next_recovery_id;
 
         if replacement.is_none() && has_gap {
-            return Err(anyhow!(
-                "Tycho header gap requires reconnect and a fresh authoritative replacement"
-            ));
+            return Err(TychoHeaderGap.into());
         }
 
         if let Some(mut pending) = replacement {
+            if pending.reference.is_some() {
+                validate_fresh_session(&guard.partitions, &pending.candidates, feed)?;
+            }
             apply_replacement_feed_message(&mut pending.candidates, &message, feed)?;
-            if replacement_is_aligned(&pending.candidates, &expected_protocols) {
+            if pending.ready(&expected_protocols) {
                 let elapsed_ms = pending.started_at.elapsed().as_millis() as u64;
                 info!(
                     event = "broadcaster_upstream_recovery_aligned",
@@ -670,7 +753,8 @@ impl BroadcasterSnapshotCache {
                 return Ok(BroadcasterStagedUpdate {
                     message: None,
                     apply_mode: BroadcasterStagedUpdateApplyMode::Replacement {
-                        partitions: guard.partitions.clone(),
+                        // The live cache stays quarantined in place until alignment.
+                        partitions: BTreeMap::new(),
                         expected_protocols,
                         pending: Some(pending),
                         next_recovery_id,
@@ -682,6 +766,10 @@ impl BroadcasterSnapshotCache {
             }
         }
 
+        if resync_active {
+            // The private recovery transaction can still be serializing or draining.
+            validate_fresh_session(&guard.partitions, &guard.partitions, feed)?;
+        }
         validate_raw_update_message(&guard.partitions, &message)?;
         Ok(BroadcasterStagedUpdate {
             message: Some(message),
@@ -725,7 +813,9 @@ impl BroadcasterSnapshotCache {
                 pending,
                 next_recovery_id,
             } => {
-                guard.partitions = partitions;
+                if pending.is_none() {
+                    guard.partitions = partitions;
+                }
                 guard.expected_protocols = expected_protocols;
                 guard.replacement = pending;
                 guard.next_recovery_id = next_recovery_id;
@@ -933,7 +1023,7 @@ impl BroadcasterSnapshotCache {
 
     // Called under the same lifecycle gate as the following snapshot pin. Do not
     // re-bootstrap a consumer onto the revert itself or onto a partial successor.
-    pub(crate) async fn ready_after_revert(
+    pub(crate) async fn ready_for_snapshot_refresh(
         &self,
         required: &BTreeMap<BroadcasterBackend, Vec<ProtocolKind>>,
     ) -> bool {
@@ -1514,6 +1604,64 @@ fn find_raw_protocol_message_mut<'a>(
         .values_mut()
         .flat_map(|partition| &mut partition.messages)
         .find(|message| message.protocol == protocol)
+}
+
+// Only a brand new Tycho builder may seed these candidates. No state from the
+// failed connection is retained. A second gap, including a delta-only jump or
+// a status-only header advance, must never fill a hole in this replacement.
+fn validate_fresh_session(
+    quarantined: &BTreeMap<BroadcasterBackend, BroadcasterPartitionState>,
+    candidates: &BTreeMap<BroadcasterBackend, BroadcasterPartitionState>,
+    feed: &FeedMessage<BlockHeader>,
+) -> Result<()> {
+    for (protocol, incoming) in &feed.state_msgs {
+        let header = &incoming.header;
+        ensure!(
+            !header.revert && header.partial_block_index.is_none(),
+            "partial or reverted block during Base resync for {protocol}"
+        );
+        if let Some(previous) = find_raw_protocol_message(candidates, protocol) {
+            let last = &previous.message.header;
+            ensure!(
+                header.number
+                    == last
+                        .number
+                        .checked_add(1)
+                        .context("header number overflow")?
+                    && header.parent_hash == last.hash,
+                "nonconsecutive Base resync for {protocol}"
+            );
+        } else if incoming.snapshots.states.is_empty() && incoming.snapshots.vm_storage.is_empty() {
+            // A fresh subscription to a protocol with zero tracked pools still
+            // delivers an initial message. Never silently erase a populated one.
+            ensure!(
+                find_raw_protocol_message(quarantined, protocol).is_some_and(|old| old
+                    .message
+                    .snapshots
+                    .states
+                    .is_empty()
+                    && old.message.snapshots.vm_storage.is_empty()),
+                "missing initial snapshot during Base resync for {protocol}"
+            );
+        }
+    }
+    for (protocol, status) in &feed.sync_states {
+        if let SynchronizerState::Ready(header) = status {
+            let actual = feed
+                .state_msgs
+                .get(protocol)
+                .map(|message| &message.header)
+                .or_else(|| {
+                    find_raw_protocol_message(candidates, protocol)
+                        .map(|previous| &previous.message.header)
+                });
+            ensure!(
+                actual.is_some_and(|head| head.number == header.number && head.hash == header.hash),
+                "missing ready block during Base resync for {protocol}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn apply_replacement_feed_message(

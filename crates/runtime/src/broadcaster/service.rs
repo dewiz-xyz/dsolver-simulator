@@ -9,7 +9,7 @@ use alloy_primitives::keccak256;
 use anyhow::{Context, Result};
 use futures::FutureExt;
 use state_history::{CheckpointKind, StreamPosition};
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{oneshot, Mutex, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::warn;
@@ -22,7 +22,7 @@ use crate::broadcaster::redis_publisher::{
     format_redis_snapshot_id, format_redis_stream_id, BroadcasterDeploymentPhase,
     BroadcasterRecoveryTransaction, BroadcasterRedisPublisher, BroadcasterRedisPublisherMode,
     OversizedRedisEntry, RecoveryCommitAdoptionUncertain, RecoveryPublicationCancelled,
-    STARTUP_HANDOFF_ABORT_AFTER,
+    STARTUP_HANDOFF_ABORT_AFTER, STATUS_VERIFY_TIMEOUT,
 };
 use crate::broadcaster::state::{
     combine_snapshot_exports, BroadcasterReadiness, BroadcasterRecoverySource,
@@ -261,6 +261,7 @@ impl RecoveryPublicationPhase {
 struct RecoveryPublicationState {
     work_id: u64,
     phase: RecoveryPublicationPhase,
+    base_resync_commit: Option<oneshot::Sender<Instant>>,
     local_failures: u8,
     started_at: Instant,
     warned: bool,
@@ -289,6 +290,7 @@ impl Default for RecoveryPublicationState {
         Self {
             work_id: 0,
             phase: RecoveryPublicationPhase::Idle,
+            base_resync_commit: None,
             local_failures: 0,
             started_at: Instant::now(),
             warned: false,
@@ -379,19 +381,19 @@ struct StartupCandidateCapture {
 // with Redis appends, snapshot capture and installation. Notify stores one wake while
 // another export runs; the revision (not the wake) decides whether work is pending.
 #[derive(Debug, Default)]
-struct RevertRefresh {
+struct SnapshotRefresh {
     revision: AtomicU64,
     installed: AtomicU64,
     wake: tokio::sync::Notify,
 }
 
-impl RevertRefresh {
+impl SnapshotRefresh {
     fn pending(&self) -> bool {
         self.revision.load(Ordering::Acquire) != self.installed.load(Ordering::Acquire)
     }
 
-    fn observe_commit(&self, reverted: bool) {
-        if reverted {
+    fn observe_commit(&self, requires_refresh: bool) {
+        if requires_refresh {
             self.revision.fetch_add(1, Ordering::AcqRel);
         }
         if self.pending() {
@@ -420,7 +422,8 @@ pub struct BroadcasterServiceState {
     snapshot_artifact: Arc<RwLock<Option<Arc<BroadcasterSnapshotArtifact>>>>,
     snapshot_boundary_retention: Arc<Mutex<Option<CachedSnapshotBoundaryRetention>>>,
     snapshot_refresh_active: Arc<AtomicBool>,
-    revert_refresh: Arc<RevertRefresh>,
+    base_resync_active: Arc<AtomicBool>,
+    snapshot_refresh: Arc<SnapshotRefresh>,
     recovery_publication: Arc<Mutex<RecoveryPublicationState>>,
     recovery_workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
     recovery_monitors: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -480,7 +483,8 @@ impl BroadcasterServiceState {
             snapshot_artifact: Arc::new(RwLock::new(None)),
             snapshot_boundary_retention: Arc::new(Mutex::new(None)),
             snapshot_refresh_active: Arc::new(AtomicBool::new(false)),
-            revert_refresh: Arc::default(),
+            base_resync_active: Arc::new(AtomicBool::new(false)),
+            snapshot_refresh: Arc::default(),
             recovery_publication: Arc::new(Mutex::new(RecoveryPublicationState::default())),
             recovery_workers: Arc::new(Mutex::new(Vec::new())),
             recovery_monitors: Arc::new(Mutex::new(Vec::new())),
@@ -618,6 +622,66 @@ impl BroadcasterServiceState {
         self.upstream.mark_build_failed(error).await;
     }
 
+    pub(crate) fn base_resync_active(&self) -> bool {
+        self.base_resync_active.load(Ordering::Acquire)
+    }
+
+    // The caller owns the raw stream. Never turn a passive warmup, writer
+    // handoff, or an in-flight recovery failure into a second publication.
+    pub(crate) async fn begin_base_resync(&self) -> Result<oneshot::Receiver<Instant>> {
+        let _gate = self.lifecycle_gate.lock().await;
+        anyhow::ensure!(
+            self.chain_id() == 8453
+                && self.initial_bootstrap_is_complete()
+                && !self.required_protocols.is_empty()
+                && self.snapshot_artifact.read().await.is_some()
+                && !self.redis_publisher.feeds_are_paused()
+                && self.publisher_mode().await == BroadcasterRedisPublisherMode::Active
+                && self.recovery_publication.lock().await.phase == RecoveryPublicationPhase::Idle,
+            "Base resync requires a bootstrapped active writer with no recovery in flight"
+        );
+        let observer = self
+            .chain_head_observer
+            .clone()
+            .context("missing Base RPC observer")?;
+        self.base_resync_active.store(true, Ordering::Release);
+        self.upstream.mark_disconnected("header_gap", None).await;
+        self.cache
+            .begin_verified_replacement(observer, self.required_protocols.clone())
+            .await;
+        self.redis_publisher.verify_active_writer().await?;
+        // Arm this gap under the lifecycle gate. A previous recovery's status
+        // must never start the new export deadline.
+        let (commit, committed) = oneshot::channel();
+        self.recovery_publication.lock().await.base_resync_commit = Some(commit);
+        Ok(committed)
+    }
+
+    pub(crate) async fn recheck_base_reference(&self) -> Result<()> {
+        let _gate = self.lifecycle_gate.lock().await;
+        anyhow::ensure!(
+            !self.redis_publisher.feeds_are_paused()
+                && self.publisher_mode().await == BroadcasterRedisPublisherMode::Active,
+            "Base writer lost authority during resync"
+        );
+        if let Some(source) = self.cache.confirm_waiting_replacement().await {
+            self.start_recovery_publication(source).await;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn base_resync_ready(&self) -> bool {
+        let status = self.status_snapshot().await;
+        status.readiness == BroadcasterReadiness::Ready
+            && status.recovery.last_outcome == Some("committed")
+            && !self.snapshot_refresh.pending()
+            && self.publisher_mode().await == BroadcasterRedisPublisherMode::Active
+    }
+
+    pub(crate) fn finish_base_resync(&self) {
+        self.base_resync_active.store(false, Ordering::Release);
+    }
+
     pub async fn mark_stream_disconnected(
         &self,
         reason: impl Into<String>,
@@ -681,6 +745,9 @@ impl BroadcasterServiceState {
         // Close promotion here instead of waiting for main to get the feed error, so an
         // attempt that finishes in that gap can't promote a writer that's about to exit.
         self.redis_publisher.begin_shutdown();
+        if self.base_resync_active() {
+            self.cancel_recovery_publication().await;
+        }
         // Fatal feed paths must reach main before the process shutdown deadline can start.
         self.upstream.mark_disconnected(reason, last_error).await;
     }
@@ -1082,10 +1149,10 @@ impl BroadcasterServiceState {
         Ok(Some(boundary))
     }
 
-    pub(super) async fn wait_for_revert_refresh(&self) {
+    pub(super) async fn wait_for_snapshot_refresh(&self) {
         loop {
-            self.revert_refresh.wake.notified().await;
-            if self.revert_refresh.pending() {
+            self.snapshot_refresh.wake.notified().await;
+            if self.snapshot_refresh.pending() {
                 return;
             }
         }
@@ -1177,7 +1244,20 @@ impl BroadcasterServiceState {
             ));
         }
         let _gate = self.lifecycle_gate.lock().await;
-        let staged = self.cache.stage_feed_message(feed).await?;
+        let staged = self
+            .cache
+            .stage_session_update(feed, self.base_resync_active())
+            .await;
+        if staged
+            .as_ref()
+            .is_err_and(anyhow::Error::is::<super::state::TychoHeaderGap>)
+            && self.publisher_mode().await == BroadcasterRedisPublisherMode::Passive
+        {
+            // A queued startup promotion can take this gate before the supervisor
+            // handles the error. Fence it here while rejection is still atomic.
+            self.redis_publisher.begin_shutdown();
+        }
+        let staged = staged?;
         let publishes_update = staged.publishes_update();
         let native_progress = (!staged.has_replacement_ready())
             .then(|| {
@@ -1194,7 +1274,7 @@ impl BroadcasterServiceState {
             let reverted = reverts_block(&message);
             self.publish_staged_feed_update(staged, message, native_progress)
                 .await?;
-            self.revert_refresh.observe_commit(reverted);
+            self.snapshot_refresh.observe_commit(reverted);
         } else {
             self.cache.commit_staged_update(staged).await?;
         }
@@ -1527,9 +1607,6 @@ impl BroadcasterServiceState {
             else {
                 return;
             };
-            // A revert buffered during replacement cannot be snapshotted before the
-            // recovery is committed and drained. Wake the exporter again at that point.
-            self.revert_refresh.observe_commit(false);
             if let Some(native_block) = finish.complete_native_block {
                 self.upstream.record_native_progress(native_block).await;
             }
@@ -1648,6 +1725,14 @@ impl BroadcasterServiceState {
         recovery.complete_native_blocks.clear();
         recovery.last_outcome = Some("committed");
         recovery.last_duration_ms = Some(duration_ms);
+        // Require a new replay boundary after RecoveryCommit before exposing Idle.
+        // The exporter takes this lock before pinning a snapshot. This also wakes
+        // any pending refresh for a revert buffered during recovery.
+        self.snapshot_refresh
+            .observe_commit(self.base_resync_active());
+        if let Some(commit) = recovery.base_resync_commit.take() {
+            let _ = commit.send(Instant::now());
+        }
         drop(recovery);
         emit_broadcaster_recovery_outcome(
             "committed",
@@ -1846,7 +1931,10 @@ impl BroadcasterServiceState {
     }
 
     pub async fn broadcast_heartbeat(&self) -> Result<()> {
-        if self.recovery_is_active().await || self.redis_publisher.recovery_gate_is_open().await {
+        if self.base_resync_active()
+            || self.recovery_is_active().await
+            || self.redis_publisher.recovery_gate_is_open().await
+        {
             self.redis_publisher.renew_lease().await?;
             self.snapshot_sessions
                 .cleanup_expired_snapshot_sessions()
@@ -1884,6 +1972,9 @@ impl BroadcasterServiceState {
             "combined broadcaster snapshot session requires at least one service"
         );
         ensure_shared_lifecycle(services, "combined broadcaster snapshot session")?;
+        if services.iter().any(Self::base_resync_active) {
+            return Ok(None);
+        }
         if let Err(error) = services[0].redis_publisher.verify_active_writer().await {
             warn!(
                 error = %error,
@@ -1915,6 +2006,18 @@ impl BroadcasterServiceState {
                 artifact_snapshot_id = artifact.snapshot_id,
                 "Refusing stale broadcaster snapshot artifact"
             );
+            return Ok(None);
+        }
+        // Retention checks may span an entire resync. Recheck admission and
+        // artifact identity after the last Redis await.
+        if services.iter().any(Self::base_resync_active)
+            || services[0]
+                .snapshot_artifact
+                .read()
+                .await
+                .as_ref()
+                .is_none_or(|current| !Arc::ptr_eq(current, &artifact))
+        {
             return Ok(None);
         }
         services[0]
@@ -1977,7 +2080,7 @@ impl BroadcasterServiceState {
             snapshot.readiness = BroadcasterReadiness::SnapshotUnexportable;
         }
         let recovery = self.recovery_status().await;
-        if recovery.active {
+        if recovery.active || (self.base_resync_active() && self.snapshot_refresh.pending()) {
             snapshot.readiness = BroadcasterReadiness::UpstreamRecovering;
         }
         snapshot.recovery = recovery;
@@ -2127,19 +2230,28 @@ impl BroadcasterServiceState {
                     recovery_work_ids.push(recovery.work_id);
                 }
                 let raw = &services[0];
-                let revision = raw.revert_refresh.revision.load(Ordering::Acquire);
-                if raw.revert_refresh.pending()
-                    && !raw.cache.ready_after_revert(&raw.required_protocols).await
+                let revision = raw.snapshot_refresh.revision.load(Ordering::Acquire);
+                if raw.snapshot_refresh.pending()
+                    && !raw
+                        .cache
+                        .ready_for_snapshot_refresh(&raw.required_protocols)
+                        .await
                 {
                     return Ok(None);
                 }
                 let Some(raw_source) = raw.cache.pin_snapshot_source().await else {
                     return Ok(None);
                 };
-                let publisher = services[0].redis_publisher.status_snapshot().await;
-                let boundary = publisher.replay_boundary.ok_or_else(|| {
-                    anyhow::anyhow!("active Redis replay boundary is unavailable")
-                })?;
+                // A lease renewal can hold the publisher lock and make status
+                // fall back to a boundary cached before the recovery commit.
+                let boundary = tokio::time::timeout(
+                    STATUS_VERIFY_TIMEOUT,
+                    raw.redis_publisher.replay_boundary(),
+                )
+                .await
+                .context(
+                    "timed out verifying the active Redis replay boundary for snapshot export",
+                )??;
                 let chain_id = services[0].cache.chain_id();
                 let mut captured = vec![(
                     services[0].cache.clone(),
@@ -2807,10 +2919,10 @@ async fn install_snapshot_artifact_if_current(
     captured_revision: u64,
 ) -> Result<()> {
     let _gate = services[0].lifecycle_gate.lock().await;
-    let refresh = &services[0].revert_refresh;
+    let refresh = &services[0].snapshot_refresh;
     anyhow::ensure!(
         refresh.revision.load(Ordering::Acquire) == captured_revision,
-        "snapshot artifact crossed a committed block revert"
+        "snapshot artifact crossed a committed block revert or recovery"
     );
     anyhow::ensure!(
         captured_recovery_work_ids.len() == services.len(),
@@ -2870,6 +2982,7 @@ fn ensure_shared_lifecycle(services: &[BroadcasterServiceState], context: &str) 
 
 #[cfg(test)]
 mod tests {
+    mod base_resync;
     use std::collections::{BTreeMap, HashMap};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -3584,7 +3697,7 @@ mod tests {
             status.state_msgs.clear();
             service.apply_feed_message(&status).await?;
             BroadcasterServiceState::run_snapshot_export_preflight(services).await?;
-            assert!(service.revert_refresh.pending());
+            assert!(service.snapshot_refresh.pending());
             service
                 .apply_feed_message(&partial_raw_feed(11, 11, 10))
                 .await?;
@@ -3662,7 +3775,7 @@ mod tests {
             .replay_boundary
             .ok_or_else(|| anyhow!("missing writer boundary"))?;
         timeout(Duration::from_secs(3), async {
-            while service.revert_refresh.pending() {
+            while service.snapshot_refresh.pending() {
                 tokio::task::yield_now().await;
             }
         })
@@ -3672,7 +3785,10 @@ mod tests {
             .await?
             .ok_or_else(|| anyhow!("missing post-revert session"))?;
         assert_eq!(session.redis_replay_boundary, boundary);
-        assert_eq!(service.revert_refresh.installed.load(Ordering::Acquire), 2);
+        assert_eq!(
+            service.snapshot_refresh.installed.load(Ordering::Acquire),
+            2
+        );
         Ok(())
     }
 

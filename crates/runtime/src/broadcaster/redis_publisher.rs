@@ -40,7 +40,7 @@ const STALE_WRITER_MESSAGE: &str = "stale Redis broadcaster writer";
 // Keep this in sync with the writer fence errors returned by the Lua scripts.
 pub(super) const MISSING_FENCE_MESSAGE: &str = "missing Redis broadcaster writer fence";
 const WRITER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const STATUS_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const STATUS_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const RECOVERY_REDIS_ENTRY_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const LIVE_REDIS_ENTRY_MAX_BYTES: usize = 8 * 1024 * 1024;
 const RECOVERY_FRAGMENT_TARGET_BYTES: usize = 3_500_000;
